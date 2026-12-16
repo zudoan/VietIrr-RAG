@@ -547,6 +547,56 @@ class RAGInferenceService:
             cand["candidate_rank"] = rank_idx
         return merged
 
+    def _build_unverified_llm_fallback(
+        self,
+        question: str,
+        base_note: str,
+        *,
+        has_related_refs: bool = False,
+    ) -> str:
+        """When no verified PDF evidence is available, let the live Ollama LLM provide a
+        concise general-knowledge reference answer with an explicit unverified disclaimer.
+        Never passes restricted document text; falls back cleanly to base_note if unavailable.
+        """
+        provider = getattr(self, "_provider", None)
+        if not isinstance(provider, OllamaProvider):
+            return base_note
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Bạn là trợ lý chuyên ngành thủy lợi Việt Nam. Kho tài liệu PDF hiện không có "
+                    "bằng chứng xác thực trực tiếp cho câu hỏi này. Hãy trả lời ngắn gọn, hữu ích "
+                    "(tối đa 4-5 câu, tiếng Việt rõ ràng) dựa trên kiến thức chuyên môn phổ thông. "
+                    "Không bịa số hiệu quyết định hay trích dẫn trang PDF. "
+                    "Bắt buộc trả về đúng JSON dạng {\"reference_answer\": \"...\"}."
+                ),
+            },
+            {"role": "user", "content": question},
+        ]
+        try:
+            resp = provider.generate(messages)
+            raw = str(getattr(resp, "content", "") or "").strip()
+            ref_ans = ""
+            if raw:
+                try:
+                    parsed_obj = json.loads(raw)
+                    if isinstance(parsed_obj, dict):
+                        ref_ans = str(parsed_obj.get("reference_answer") or parsed_obj.get("answer") or "").strip()
+                except Exception:
+                    ref_ans = raw
+            if not ref_ans or len(ref_ans) < 12:
+                return base_note
+            header = (
+                "⚠️ Lưu ý: Hệ thống không tìm thấy bằng chứng xác thực trong kho tài liệu PDF "
+                "được cấp phép cho câu hỏi này. Dưới đây là câu trả lời tham khảo từ kiến thức "
+                "chung của AI (chưa được kiểm chứng theo tài liệu gốc):\n\n"
+            )
+            tail = "\n\nBạn có thể xem thêm các tài liệu liên quan bên dưới để đối chiếu." if has_related_refs else ""
+            return f"{header}{ref_ans}{tail}"
+        except Exception:
+            return base_note
+
     def _try_v5_structured_lookup(
         self,
         question: str,
@@ -1535,7 +1585,8 @@ class RAGInferenceService:
             citations = []
         elif reason_code == "ENTITY_NOT_IN_PERMITTED_EVIDENCE":
             resp_type = "NO_RELEVANT_EVIDENCE"
-            final_answer = "Không tìm thấy thông tin về công trình/đối tượng được hỏi trong các tài liệu được phép truy cập công khai."
+            base_note = "Không tìm thấy thông tin về công trình/đối tượng được hỏi trong các tài liệu được phép truy cập công khai."
+            final_answer = self._build_unverified_llm_fallback(effective_question, base_note)
             retrieved_references = []
             citations = []
         elif reason_code == "CLARIFICATION_NEEDED":
@@ -1550,6 +1601,7 @@ class RAGInferenceService:
                 "tan hung", "an long", "long xuyen", "son la", "hoa binh", "bac nam ha", "cai lon",
                 "vung liem", "tan dinh", "nam dinh", "lai chau", "tuyen quang", "thac ba",
                 "o nhiem", "chat luong nuoc", "xam nhap man", "nguon nuoc", "nguy co",
+                "tri an", "dau tieng", "thuy dien", "cap nuoc", "xa lu", "dap ",
             )
             if public_mode and not any(sig in fq_oos for sig in hydraulic_signals):
                 resp_type = "OUT_OF_SCOPE"
@@ -1559,20 +1611,27 @@ class RAGInferenceService:
                 citations = []
             else:
                 resp_type = "NO_RELEVANT_EVIDENCE"
-                final_answer = "Không tìm thấy bằng chứng liên quan được phép sử dụng trong cơ sở dữ liệu tài liệu hiện có."
+                base_note = "Không tìm thấy bằng chứng liên quan được phép sử dụng trong cơ sở dữ liệu tài liệu hiện có."
+                final_answer = self._build_unverified_llm_fallback(effective_question, base_note)
         elif generation.abstained:
             accessible_refs = [ref for ref in retrieved_references if ref.get("snippet") or ref.get("viewer_url")]
             if accessible_refs:
                 resp_type = "RELATED_EVIDENCE"
                 retrieved_references = accessible_refs
-                final_answer = (
+                base_note = (
                     "Chưa đủ căn cứ để kết luận chắc chắn cho câu hỏi này, "
                     "nhưng hệ thống tìm thấy các tài liệu liên quan để bạn tham khảo:"
+                )
+                final_answer = self._build_unverified_llm_fallback(
+                    effective_question,
+                    base_note,
+                    has_related_refs=True,
                 )
             else:
                 resp_type = "NO_RELEVANT_EVIDENCE"
                 retrieved_references = []
-                final_answer = "Không tìm thấy bằng chứng liên quan được phép sử dụng trong cơ sở dữ liệu tài liệu hiện có."
+                base_note = "Không tìm thấy bằng chứng liên quan được phép sử dụng trong cơ sở dữ liệu tài liệu hiện có."
+                final_answer = self._build_unverified_llm_fallback(effective_question, base_note)
         elif grounding.get("partial_grounded"):
             resp_type = "PARTIAL_GROUNDED_ANSWER"
             final_answer = generation.answer
