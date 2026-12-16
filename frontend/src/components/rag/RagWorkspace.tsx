@@ -13,7 +13,9 @@ import {
   HelpCircle,
   Layers,
   MapPin,
+  MessageSquare,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
@@ -23,10 +25,165 @@ import {
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../../api'
 import { OPERATIONAL_CORPUS_V4 } from '../../config/systemMetrics'
-import { VERIFIED_DEMO_QUESTIONS, type DemoQuestionItem } from '../../config/demoQuestions'
-import type { Evidence, QAResponse, SearchResponse, ServiceStatus } from '../../types'
+import { VERIFIED_DEMO_QUESTIONS } from '../../config/demoQuestions'
+import type {
+  DocumentSearchResult,
+  Evidence,
+  HydratedConversationTurnRecord,
+  QACitation,
+  QAResponse,
+  QAResponseType,
+  SearchResponse,
+  ServiceStatus,
+} from '../../types'
 import { InAppPdfViewer } from '../pdf/InAppPdfViewer'
 import { DataFlowVisualizer } from './DataFlowVisualizer'
+
+interface ConversationTurn {
+  id: string
+  question: string
+  answer: string
+  resolvedQuery?: string | null
+  contextUsed?: boolean
+  responseType?: QAResponse['response_type']
+  abstained?: boolean
+  abstentionType?: QAResponse['abstention_type']
+  clarificationPrompt?: string | null
+  citations?: QACitation[]
+  retrievedReferences?: QACitation[]
+  documentResults?: DocumentSearchResult[]
+  isPending?: boolean
+  error?: string | null
+}
+
+const CONV_SESSION_KEY = 'viirr_conversation_session_v1'
+
+function saveConversationSession(conversationId: string, sessionToken: string): void {
+  try {
+    window.sessionStorage.setItem(
+      CONV_SESSION_KEY,
+      JSON.stringify({ conversationId, sessionToken })
+    )
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
+
+function loadConversationSession(): { conversationId: string; sessionToken: string } | null {
+  try {
+    const raw = window.sessionStorage.getItem(CONV_SESSION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { conversationId?: unknown; sessionToken?: unknown }
+    if (
+      typeof parsed?.conversationId === 'string' &&
+      parsed.conversationId.trim() &&
+      typeof parsed?.sessionToken === 'string' &&
+      parsed.sessionToken.trim()
+    ) {
+      return { conversationId: parsed.conversationId, sessionToken: parsed.sessionToken }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function clearConversationSession(): void {
+  try {
+    window.sessionStorage.removeItem(CONV_SESSION_KEY)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function isSystemErrorResponseType(responseType?: QAResponseType | string | null): boolean {
+  return responseType === 'ERROR' || responseType === 'SYSTEM_ERROR' || responseType === 'SYSTEM_BUSY'
+}
+
+function isAbstainedResponseType(responseType?: QAResponseType | string | null): boolean {
+  return (
+    responseType === 'ABSTAINED' ||
+    responseType === 'RELATED_EVIDENCE' ||
+    responseType === 'NO_RELEVANT_EVIDENCE' ||
+    responseType === 'OUT_OF_SCOPE' ||
+    responseType === 'CLARIFICATION_NEEDED'
+  )
+}
+
+function hydrateTranscriptFromRecords(records: HydratedConversationTurnRecord[]): ConversationTurn[] {
+  const hydrated: ConversationTurn[] = []
+  for (const rec of records) {
+    if (rec.role === 'user') {
+      hydrated.push({
+        id: rec.message_id,
+        question: rec.content,
+        answer: '',
+        resolvedQuery: rec.resolved_query ?? null,
+        contextUsed: Boolean(rec.resolved_query && rec.resolved_query !== rec.content),
+      })
+    } else if (rec.role === 'assistant') {
+      const responseType = (rec.response_type ?? 'ANSWER') as QAResponse['response_type']
+      const isClarification = responseType === 'CLARIFICATION_NEEDED'
+      const isSystemError = isSystemErrorResponseType(responseType)
+      const isAbstained =
+        !isSystemError &&
+        (typeof rec.abstained === 'boolean'
+          ? rec.abstained
+          : isAbstainedResponseType(responseType))
+      const citations = Array.isArray(rec.citations) ? rec.citations : []
+      const retrievedReferences = Array.isArray(rec.retrieved_references) ? rec.retrieved_references : []
+      const documentResults = Array.isArray(rec.document_results) ? rec.document_results : []
+      const clarificationPrompt = isClarification ? (rec.clarification_prompt ?? rec.content) : null
+      const errorText = isSystemError ? (rec.content || 'Hệ thống đang bận hoặc gặp lỗi.') : null
+      const last = hydrated[hydrated.length - 1]
+      if (last && !last.answer && !last.responseType && !last.isPending) {
+        last.answer = rec.content
+        last.responseType = responseType
+        last.abstained = isAbstained
+        last.abstentionType = rec.abstention_type
+        last.clarificationPrompt = clarificationPrompt
+        last.citations = citations
+        last.retrievedReferences = retrievedReferences
+        last.documentResults = documentResults
+        last.error = errorText
+      } else {
+        hydrated.push({
+          id: rec.message_id,
+          question: '',
+          answer: rec.content,
+          responseType,
+          abstained: isAbstained,
+          abstentionType: rec.abstention_type,
+          clarificationPrompt,
+          citations,
+          retrievedReferences,
+          documentResults,
+          error: errorText,
+        })
+      }
+    }
+  }
+  return hydrated
+}
+
+function citationToEvidence(citation: QACitation, rank: number, isRetrievedReferenceOnly: boolean): Evidence {
+  return {
+    rank,
+    evidence_id: citation.evidence_id,
+    doc_id: citation.document_id,
+    page_number: citation.page_number,
+    unit_type: citation.unit_type,
+    score: 0,
+    relevance: 1,
+    text: citation.snippet ?? null,
+    title: citation.title,
+    source_agency: citation.source_agency,
+    doc_type: isRetrievedReferenceOnly ? 'Tài liệu truy xuất tham khảo (chưa đủ chứng minh)' : 'R6 source evidence',
+    redistribution_status: isRetrievedReferenceOnly ? 'UNVERIFIED_REFERENCE' : citation.provenance_status,
+    pdf_available: citation.provenance_status === 'VALID' && Boolean(citation.viewer_url),
+    pdf_url: citation.viewer_url ?? undefined,
+  }
+}
 
 // Verified fallback queries from READINESS_COUNTS.json & DEV set
 export const PRESET_BENCHMARK_QUERIES = [
@@ -131,6 +288,14 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
   const [activePdfEvidence, setActivePdfEvidence] = useState<Evidence | null>(null)
   const [corpusVersion, setCorpusVersion] = useState('V4_R6_FROZEN')
   const [showTechDetails, setShowTechDetails] = useState(false)
+  const [conversationId, setConversationId] = useState<string | null>(null)
+  const [sessionToken, setSessionToken] = useState<string | null>(null)
+  const [conversationTurns, setConversationTurns] = useState<ConversationTurn[]>([])
+  const [isResumingSession, setIsResumingSession] = useState(false)
+  const [resumedContext, setResumedContext] = useState<{
+    activeDocTitle?: string | null
+    activeEntity?: string | null
+  } | null>(null)
   const [activeDemoFilter, setActiveDemoFilter] = useState<'ALL' | 'SINGLE' | 'COMPARE' | 'HYDRO' | 'BOUNDARY'>('ALL')
 
   const filteredDemoQuestions = useMemo(() => {
@@ -157,40 +322,137 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
     }).catch(() => {})
   }, [])
 
+  useEffect(() => {
+    if (initialQuery) return
+    const saved = loadConversationSession()
+    if (!saved) return
+    let cancelled = false
+    setIsResumingSession(true)
+    api.getConversation(saved.conversationId, saved.sessionToken)
+      .then((state) => {
+        if (cancelled) return
+        setConversationId(state.conversation_id)
+        setSessionToken(saved.sessionToken)
+        setConversationTurns(hydrateTranscriptFromRecords(state.turns as HydratedConversationTurnRecord[]))
+        setResumedContext({
+          activeDocTitle: state.active_doc_title,
+          activeEntity: state.active_entity,
+        })
+      })
+      .catch(() => {
+        if (cancelled) return
+        clearConversationSession()
+        setConversationId(null)
+        setSessionToken(null)
+      })
+      .finally(() => {
+        if (!cancelled) setIsResumingSession(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [initialQuery])
+
   const handleOpenPdfViewer = (ev: Evidence) => {
     setActivePdfEvidence(ev)
     setSelectedEvidence(ev)
     setIsPdfViewerOpen(true)
   }
 
+  const handleInspectCitation = (citation: QACitation, isRefOnly = false, openPdf = false) => {
+    const matchedEv = searchResponse?.results.find(
+      (r) => r.doc_id === citation.document_id && r.page_number === citation.page_number
+    )
+    const targetEv = matchedEv ?? citationToEvidence(citation, 1, isRefOnly)
+    if (openPdf) {
+      handleOpenPdfViewer(targetEv)
+    } else {
+      setSelectedEvidence(targetEv)
+    }
+  }
+
+  const handleNewConversation = async () => {
+    const cid = conversationId
+    const tok = sessionToken
+    clearConversationSession()
+    setConversationId(null)
+    setSessionToken(null)
+    setConversationTurns([])
+    setResumedContext(null)
+    setQaResponse(null)
+    setSearchResponse(null)
+    setSelectedEvidence(null)
+    setRequestError(null)
+    if (cid && tok) {
+      await api.clearConversation(cid, tok).catch(() => {})
+    }
+  }
+
   const handleExecuteR6 = async (targetQuery?: string) => {
     const q = (targetQuery ?? query).trim()
     if (!q) return
+    const pendingTurnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     setIsSearching(true)
     setRequestError(null)
+    setQuery('')
+    setConversationTurns((prev) => [
+      ...prev.slice(-11),
+      {
+        id: pendingTurnId,
+        question: q,
+        answer: '',
+        isPending: true,
+      },
+    ])
     try {
-      const response = await api.ask(q)
+      let cid = conversationId
+      let tok = sessionToken
+      if (!cid || !tok) {
+        const created = await api.createConversation()
+        cid = created.conversation_id
+        tok = created.session_token
+        setConversationId(cid)
+        setSessionToken(tok)
+        saveConversationSession(cid, tok)
+      }
+      const response = await api.ask(q, cid, tok)
+      const effectiveCid = response.conversation_id ?? cid
+      if (effectiveCid && tok) {
+        saveConversationSession(effectiveCid, tok)
+      }
+      const responseType = response.response_type ?? 'ANSWER'
+      const isSystemError = isSystemErrorResponseType(responseType)
       setQaResponse(response)
+      setResumedContext(null)
+      setConversationTurns((prev) =>
+        prev.map((turn) =>
+          turn.id === pendingTurnId
+            ? {
+                ...turn,
+                id: response.message_id ?? pendingTurnId,
+                answer: response.answer,
+                resolvedQuery: response.resolved_query ?? null,
+                contextUsed: Boolean(response.context_used),
+                responseType,
+                abstained: isSystemError ? false : Boolean(response.abstained),
+                abstentionType: response.abstention_type,
+                clarificationPrompt: response.clarification_prompt ?? response.clarification_question ?? null,
+                citations: response.citations ?? [],
+                retrievedReferences: response.retrieved_references ?? [],
+                documentResults: response.document_results ?? [],
+                isPending: false,
+                error: isSystemError ? (response.answer || 'Hệ thống đang bận hoặc gặp lỗi.') : null,
+              }
+            : turn
+        )
+      )
       const rawCitations = response.citations && response.citations.length > 0
         ? response.citations
         : (response.retrieved_references ?? [])
       const isRetrievedReferenceOnly = response.citations.length === 0 && rawCitations.length > 0
-      const results: Evidence[] = rawCitations.map((citation, index) => ({
-        rank: index + 1,
-        evidence_id: citation.evidence_id,
-        doc_id: citation.document_id,
-        page_number: citation.page_number,
-        unit_type: citation.unit_type,
-        score: 0,
-        relevance: 1,
-        text: citation.snippet,
-        title: citation.title,
-        source_agency: citation.source_agency,
-        doc_type: isRetrievedReferenceOnly ? 'Tài liệu truy xuất tham khảo (chưa đủ chứng minh)' : 'R6 source evidence',
-        redistribution_status: isRetrievedReferenceOnly ? 'UNVERIFIED_REFERENCE' : citation.provenance_status,
-        pdf_available: citation.provenance_status === 'VALID',
-        pdf_url: citation.viewer_url,
-      }))
+      const results: Evidence[] = rawCitations.map((citation, index) =>
+        citationToEvidence(citation, index + 1, isRetrievedReferenceOnly)
+      )
       setSearchResponse({
         query: q, mode: 'R6_QA', answer: null,
         answer_notice: isRetrievedReferenceOnly
@@ -202,10 +464,23 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
       })
       setSelectedEvidence(results[0] ?? null)
     } catch (reason) {
+      const errMsg = reason instanceof Error ? reason.message : 'R6/Qwen runtime is unavailable.'
       setQaResponse(null)
       setSearchResponse(null)
       setSelectedEvidence(null)
-      setRequestError(reason instanceof Error ? reason.message : 'R6/Qwen runtime is unavailable.')
+      setRequestError(errMsg)
+      setConversationTurns((prev) =>
+        prev.map((turn) =>
+          turn.id === pendingTurnId
+            ? {
+                ...turn,
+                isPending: false,
+                responseType: 'ERROR',
+                error: errMsg,
+              }
+            : turn
+        )
+      )
     } finally {
       setIsSearching(false)
     }
@@ -426,7 +701,20 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
                 ))}
               </div>
 
-              <div className="toolbar-right-group">
+              <div className="toolbar-right-group" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                {(conversationId || conversationTurns.length > 0) && (
+                  <button
+                    type="button"
+                    className="btn-tech-toggle"
+                    onClick={handleNewConversation}
+                    disabled={isSearching}
+                    title="Xóa ngữ cảnh hiện tại và bắt đầu hội thoại mới"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <RotateCcw size={12} />
+                    <span>Hội thoại mới</span>
+                  </button>
+                )}
                 <ShieldCheck size={14} className="text-emerald" />
                 <span className="font-mono">Evidence-First · Provenance Verified</span>
               </div>
@@ -443,154 +731,388 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
 
         {/* Results Stream Section */}
         <div className="clean-results-section">
-          {requestError && (
+          {isResumingSession && (
+            <div className="clean-quote-box" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <RefreshCw size={14} className="spin text-teal" />
+              <span>Đang khôi phục phiên hội thoại trước đó...</span>
+            </div>
+          )}
+
+          {requestError && conversationTurns.length === 0 && (
             <div className="clean-quote-box" role="alert">
               <strong>R6/Qwen chưa khả dụng:</strong> {requestError}
             </div>
           )}
-          {/* ─── P3: USER-FRIENDLY PRIMARY ANSWER CARD ─── */}
-          {qaResponse && (
-            <section className="answer-primary-card" aria-label="Kết quả trả lời tra cứu">
+
+          {/* ─── FULL ORDERED MULTI-TURN CHAT TRANSCRIPT ─── */}
+          {conversationTurns.length > 0 && (
+            <section className="answer-primary-card" aria-label="Lịch sử hội thoại đa lượt">
               <div className="answer-card-header">
                 <div className="answer-badge-wrap">
-                  {!qaResponse.abstained ? (
-                    <span className="answer-status-badge is-verified">
-                      <CheckCircle2 size={14} className="text-emerald" />
-                      <span>Trả lời có căn cứ tài liệu</span>
-                    </span>
-                  ) : qaResponse.abstention_type === 'GUARD_REJECTED' ? (
-                    <span className="answer-status-badge is-rejected">
-                      <ShieldAlert size={14} />
-                      <span>Chưa xác minh được trích dẫn (Guard Rejection)</span>
-                    </span>
-                  ) : (qaResponse.answer.toLowerCase().includes('bổ sung thông tin') || qaResponse.answer.toLowerCase().includes('cụ thể hơn') || query.trim().length < 35) ? (
-                    <span className="answer-status-badge is-clarification">
-                      <HelpCircle size={14} />
-                      <span>Cần thêm thông tin câu hỏi</span>
-                    </span>
-                  ) : (
-                    <span className="answer-status-badge is-insufficient">
-                      <AlertCircle size={14} />
-                      <span>Chưa đủ bằng chứng trong tài liệu</span>
+                  <span className="answer-status-badge is-verified">
+                    <MessageSquare size={14} className="text-teal" />
+                    <span>Hội thoại tra cứu ({conversationTurns.length} lượt)</span>
+                  </span>
+                  {(resumedContext?.activeDocTitle || resumedContext?.activeEntity) && (
+                    <span className="cit-page font-mono" style={{ marginLeft: 8 }}>
+                      Ngữ cảnh: {resumedContext.activeEntity || resumedContext.activeDocTitle}
                     </span>
                   )}
                 </div>
-
                 <div className="answer-header-actions">
-                  {qaResponse.citations && qaResponse.citations.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn-quick-pdf"
-                      onClick={() => {
-                        const cit = qaResponse.citations[0]
-                        const matchedEv = searchResponse?.results.find(
-                          r => r.doc_id === cit.document_id && r.page_number === cit.page_number
-                        )
-                        if (matchedEv) handleOpenPdfViewer(matchedEv)
-                      }}
-                      title={`Mở PDF trực tiếp tại Trang ${qaResponse.citations[0].page_number}`}
-                    >
-                      <BookOpen size={13} />
-                      <span>Xem Trang {qaResponse.citations[0].page_number} trong PDF</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn-tech-toggle"
+                    onClick={handleNewConversation}
+                    disabled={isSearching}
+                  >
+                    <RotateCcw size={12} style={{ marginRight: 4 }} />
+                    <span>Hội thoại mới</span>
+                  </button>
                 </div>
               </div>
 
-              {/* Primary Answer Prose */}
-              <div className="answer-content-prose">
-                <p>{qaResponse.answer}</p>
-                {qaResponse.abstained && (
-                  qaResponse.abstention_type === 'GUARD_REJECTED' ? (
-                    <div className="abstention-friendly-tip is-guard">
-                      <strong>Chính sách Citation Guard:</strong> Hệ thống đã tìm thấy tài liệu liên quan nhưng chưa xác minh đối chiếu được độ chính xác tuyệt đối của câu trả lời từ các nguồn hiện có. Câu trả lời bị chặn để đảm bảo an toàn, tránh hallucination số liệu.
-                    </div>
-                  ) : (qaResponse.answer.toLowerCase().includes('bổ sung thông tin') || qaResponse.answer.toLowerCase().includes('cụ thể hơn') || query.trim().length < 35) ? (
-                    <div className="abstention-friendly-tip is-clarify">
-                      <strong>Gợi ý tra cứu:</strong> Bạn có thể bổ sung thông tin cụ thể hơn (thông số kỹ thuật, tên công trình hoặc mốc thời gian) để hệ thống tra cứu chính xác hơn.
-                    </div>
-                  ) : (
-                    <div className="abstention-friendly-tip is-insufficient">
-                      <strong>Nguyên tắc Fail-closed:</strong> Chưa tìm thấy đủ thông tin trong các tài liệu được truy xuất để đưa ra câu trả lời đáng tin cậy. Hệ thống tuân thủ nguyên tắc an toàn, từ chối phỏng đoán.
+              <div className="answer-content-prose" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {conversationTurns.map((turn, idx) => {
+                  const isSystemError =
+                    Boolean(turn.error) || isSystemErrorResponseType(turn.responseType)
+                  const isClarification =
+                    !isSystemError &&
+                    (turn.responseType === 'CLARIFICATION_NEEDED' ||
+                      Boolean(turn.clarificationPrompt))
+                  const isPartial = turn.responseType === 'PARTIAL_GROUNDED_ANSWER'
+                  const isRelatedEvidence = turn.responseType === 'RELATED_EVIDENCE'
+                  const isDocumentResults = turn.responseType === 'DOCUMENT_RESULTS'
+                  const isNoRelevant = turn.responseType === 'NO_RELEVANT_EVIDENCE'
+                  const isOutOfScope = turn.responseType === 'OUT_OF_SCOPE'
+                  const isGuardRejected = turn.abstentionType === 'GUARD_REJECTED'
+                  const turnCitations =
+                    turn.citations && turn.citations.length > 0
+                      ? turn.citations
+                      : (turn.retrievedReferences ?? [])
+                  const isTurnRefOnly =
+                    isRelatedEvidence ||
+                    ((!turn.citations || turn.citations.length === 0) &&
+                      turnCitations.length > 0)
+                  const showAbstentionNotice =
+                    !isSystemError &&
+                    !isPartial &&
+                    !isDocumentResults &&
+                    (Boolean(turn.abstained) ||
+                      isClarification ||
+                      isRelatedEvidence ||
+                      isNoRelevant ||
+                      isOutOfScope)
+
+                  return (
+                    <div
+                      key={turn.id}
+                      style={{
+                        borderBottom: idx < conversationTurns.length - 1 ? '1px solid var(--border-subtle, #e2e8f0)' : 'none',
+                        paddingBottom: idx < conversationTurns.length - 1 ? 14 : 0,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      {/* User Turn */}
+                      {turn.question && (
+                        <div
+                          style={{
+                            background: 'var(--bg-muted, #f8fafc)',
+                            border: '1px solid var(--border-subtle, #e2e8f0)',
+                            borderRadius: 8,
+                            padding: '8px 12px',
+                          }}
+                        >
+                          <div style={{ fontSize: 11, opacity: 0.75, marginBottom: 4, fontWeight: 600 }}>
+                            Lượt {idx + 1} · Câu hỏi của bạn
+                          </div>
+                          <div style={{ fontWeight: 500 }}>{turn.question}</div>
+                          {turn.contextUsed && turn.resolvedQuery && (
+                            <div style={{ fontSize: 12, marginTop: 4, opacity: 0.8 }}>
+                              <strong>Đã giải nghĩa ngữ cảnh:</strong> &ldquo;{turn.resolvedQuery}&rdquo;
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Assistant Turn */}
+                      {turn.isPending ? (
+                        <div className="clean-quote-box" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <RefreshCw size={14} className="spin text-teal" />
+                          <span>Đang truy xuất bằng chứng và đối chiếu trích dẫn...</span>
+                        </div>
+                      ) : isSystemError ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div className="answer-badge-wrap">
+                            <span className="answer-status-badge is-rejected">
+                              <AlertCircle size={13} />
+                              <span>
+                                {turn.responseType === 'SYSTEM_BUSY'
+                                  ? 'Hệ thống đang bận'
+                                  : 'Hệ thống gặp lỗi'}
+                              </span>
+                            </span>
+                          </div>
+                          <div className="clean-quote-box" role="alert">
+                            <strong>
+                              {turn.responseType === 'SYSTEM_BUSY'
+                                ? 'Hệ thống đang bận:'
+                                : 'R6/Qwen chưa khả dụng:'}
+                            </strong>{' '}
+                            {turn.error || turn.answer || 'Hệ thống đang bận hoặc gặp sự cố kỹ thuật. Vui lòng thử lại sau.'}
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div className="answer-badge-wrap">
+                            {isPartial ? (
+                              <span className="answer-status-badge is-verified">
+                                <CheckCircle2 size={13} className="text-emerald" />
+                                <span>Trả lời một phần có căn cứ</span>
+                              </span>
+                            ) : isDocumentResults ? (
+                              <span className="answer-status-badge is-verified">
+                                <Search size={13} className="text-teal" />
+                                <span>Tìm kiếm tài liệu</span>
+                              </span>
+                            ) : isRelatedEvidence ? (
+                              <span className="answer-status-badge is-clarification">
+                                <FileText size={13} />
+                                <span>Tài liệu tham khảo liên quan (chưa phải đáp án xác minh)</span>
+                              </span>
+                            ) : isClarification ? (
+                              <span className="answer-status-badge is-clarification">
+                                <HelpCircle size={13} />
+                                <span>AI cần thêm thông tin</span>
+                              </span>
+                            ) : isOutOfScope ? (
+                              <span className="answer-status-badge is-insufficient">
+                                <AlertCircle size={13} />
+                                <span>Ngoài phạm vi tài liệu thủy lợi</span>
+                              </span>
+                            ) : isNoRelevant ? (
+                              <span className="answer-status-badge is-insufficient">
+                                <AlertCircle size={13} />
+                                <span>Không tìm thấy bằng chứng liên quan</span>
+                              </span>
+                            ) : isGuardRejected ? (
+                              <span className="answer-status-badge is-rejected">
+                                <ShieldAlert size={13} />
+                                <span>Chưa xác minh được trích dẫn (Guard Rejection)</span>
+                              </span>
+                            ) : !turn.abstained ? (
+                              <span className="answer-status-badge is-verified">
+                                <CheckCircle2 size={13} className="text-emerald" />
+                                <span>AI đã tìm được đáp án</span>
+                              </span>
+                            ) : (
+                              <span className="answer-status-badge is-insufficient">
+                                <AlertCircle size={13} />
+                                <span>Chưa đủ bằng chứng trong tài liệu</span>
+                              </span>
+                            )}
+                          </div>
+
+                          {turn.answer && <p style={{ margin: 0 }}>{turn.answer}</p>}
+
+                          {/* DOCUMENT_RESULTS cards */}
+                          {isDocumentResults && turn.documentResults && turn.documentResults.length > 0 && (
+                            <div className="answer-citations-tray" style={{ marginTop: 4 }}>
+                              <span className="tray-label">Tài liệu phù hợp:</span>
+                              <div className="tray-citations-list">
+                                {turn.documentResults.map((doc) => (
+                                  <a
+                                    key={doc.doc_id}
+                                    href={api.absoluteUrl(doc.viewer_url ?? undefined) ?? doc.viewer_url ?? '#'}
+                                    target={doc.viewer_url ? '_blank' : undefined}
+                                    rel="noreferrer"
+                                    className="tray-citation-chip"
+                                    title={doc.match_reason ?? doc.doc_id}
+                                  >
+                                    <FileText size={12} className="text-teal" />
+                                    <span className="cit-title">{doc.title}</span>
+                                    {doc.year ? <span className="cit-page font-mono">{doc.year}</span> : null}
+                                    {doc.match_reason ? <span className="cit-page">{doc.match_reason}</span> : null}
+                                    <ExternalLink size={11} className="cit-arrow" />
+                                  </a>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* CLARIFICATION_NEEDED, RELATED_EVIDENCE, OUT_OF_SCOPE, NO_RELEVANT_EVIDENCE or Abstention Notice */}
+                          {showAbstentionNotice && (
+                            isClarification ? (
+                              <div className="abstention-friendly-tip is-clarify">
+                                <strong>AI cần thêm thông tin:</strong> {turn.clarificationPrompt ?? turn.answer}
+                              </div>
+                            ) : isRelatedEvidence ? (
+                              <div className="abstention-friendly-tip is-clarify">
+                                <strong>Tài liệu tham khảo liên quan:</strong> Chưa phải đáp án xác minh. Dưới đây là các đoạn tài liệu liên quan được truy xuất để bạn đối chiếu trực tiếp.
+                              </div>
+                            ) : isOutOfScope ? (
+                              <div className="abstention-friendly-tip is-insufficient">
+                                <strong>Ngoài phạm vi tài liệu thủy lợi:</strong> Câu hỏi này nằm ngoài phạm vi tài liệu chuyên ngành thủy lợi của hệ thống.
+                              </div>
+                            ) : isNoRelevant ? (
+                              <div className="abstention-friendly-tip is-insufficient">
+                                <strong>Không tìm thấy bằng chứng phù hợp:</strong> Không tìm thấy bằng chứng liên quan được phép sử dụng trong kho tài liệu hiện tại.
+                              </div>
+                            ) : isGuardRejected ? (
+                              <div className="abstention-friendly-tip is-guard">
+                                <strong>Chính sách Citation Guard:</strong> Hệ thống đã tìm thấy tài liệu liên quan nhưng chưa xác minh đối chiếu được độ chính xác tuyệt đối của câu trả lời từ các nguồn hiện có.
+                              </div>
+                            ) : (
+                              <div className="abstention-friendly-tip is-insufficient">
+                                <strong>Nguyên tắc Fail-closed:</strong> Chưa tìm thấy đủ thông tin trong các tài liệu được truy xuất để đưa ra câu trả lời đáng tin cậy.
+                              </div>
+                            )
+                          )}
+
+                          {/* Detailed RELATED_EVIDENCE list (document, page, snippet, PDF link) */}
+                          {isRelatedEvidence && turnCitations.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+                              {turnCitations.map((cit, cIdx) => {
+                                const pdfHref = cit.provenance_status === 'VALID' && cit.viewer_url
+                                  ? (api.absoluteUrl(cit.viewer_url) ?? cit.viewer_url)
+                                  : null
+                                return (
+                                  <div
+                                    key={`${turn.id}-rel-${cIdx}`}
+                                    style={{
+                                      border: '1px solid var(--border-subtle, #e2e8f0)',
+                                      borderRadius: 8,
+                                      padding: '10px 12px',
+                                      background: 'var(--bg-muted, #f8fafc)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
+                                        <FileText size={13} className="text-teal" />
+                                        <span>{cit.title}</span>
+                                        <span className="cit-page font-mono">Trang {cit.page_number}</span>
+                                      </div>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                        <button
+                                          type="button"
+                                          className="tray-citation-chip"
+                                          onClick={() => handleInspectCitation(cit, true, true)}
+                                        >
+                                          <BookOpen size={12} className="text-teal" />
+                                          <span>Xem đối chiếu</span>
+                                        </button>
+                                        {pdfHref && (
+                                          <a
+                                            href={pdfHref}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="tray-citation-chip"
+                                          >
+                                            <span>Mở PDF</span>
+                                            <ExternalLink size={11} className="cit-arrow" />
+                                          </a>
+                                        )}
+                                      </div>
+                                    </div>
+                                    {cit.snippet && (
+                                      <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, opacity: 0.9 }}>
+                                        &ldquo;{cit.snippet}&rdquo;
+                                      </p>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )}
+
+                          {/* Per-message Citations */}
+                          {!isRelatedEvidence && turnCitations.length > 0 && (
+                            <div className="answer-citations-tray">
+                              <span className="tray-label">
+                                {isTurnRefOnly ? 'Tài liệu tham khảo liên quan:' : 'Nguồn trích dẫn:'}
+                              </span>
+                              <div className="tray-citations-list">
+                                {turnCitations.map((cit, cIdx) => (
+                                  <button
+                                    key={`${turn.id}-cit-${cIdx}`}
+                                    type="button"
+                                    className="tray-citation-chip"
+                                    onClick={() => handleInspectCitation(cit, isTurnRefOnly, true)}
+                                    title={`${cit.title} — Trang ${cit.page_number}`}
+                                  >
+                                    <FileText size={12} className="text-teal" />
+                                    <span className="cit-title">{cit.title}</span>
+                                    <span className="cit-page font-mono">Trang {cit.page_number}</span>
+                                    <ArrowRight size={11} className="cit-arrow" />
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )
-                )}
+                })}
               </div>
 
-              {/* Citations bar right below answer */}
-              {qaResponse.citations && qaResponse.citations.length > 0 && (
-                <div className="answer-citations-tray">
-                  <span className="tray-label">Nguồn trích dẫn trực tiếp:</span>
-                  <div className="tray-citations-list">
-                    {qaResponse.citations.map((cit, idx) => {
-                      const matchedEv = searchResponse?.results.find(
-                        r => r.doc_id === cit.document_id && r.page_number === cit.page_number
-                      )
-                      return (
-                        <button
-                          key={idx}
-                          type="button"
-                          className="tray-citation-chip"
-                          onClick={() => {
-                            if (matchedEv) handleOpenPdfViewer(matchedEv)
-                          }}
-                          title={cit.title}
-                        >
-                          <FileText size={12} className="text-teal" />
-                          <span className="cit-title">{cit.title}</span>
-                          <span className="cit-page font-mono">Trang {cit.page_number}</span>
-                          <ArrowRight size={11} className="cit-arrow" />
-                        </button>
-                      )
-                    })}
-                  </div>
+              {/* Collapsible Technical & Diagnostics Section for Latest Response */}
+              {qaResponse && (
+                <div className="tech-details-collapsible" style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="btn-tech-toggle"
+                    onClick={() => setShowTechDetails(!showTechDetails)}
+                  >
+                    <span>Chi tiết kỹ thuật & Chẩn đoán dành cho kiểm định viên</span>
+                    <ChevronRight size={13} className={`toggle-icon ${showTechDetails ? 'open' : ''}`} />
+                  </button>
+
+                  {showTechDetails && (
+                    <div className="tech-details-body font-mono">
+                      <div className="tech-row">
+                        <span>Pipeline / Mô hình:</span>
+                        <strong>{qaResponse.pipeline} · {qaResponse.generation_model}</strong>
+                      </div>
+                      <div className="tech-row">
+                        <span>Thời gian xử lý:</span>
+                        <span>Truy xuất {qaResponse.timing_ms.retrieval} ms | Sinh phản hồi {qaResponse.timing_ms.generation} ms | Tổng {qaResponse.timing_ms.total} ms</span>
+                      </div>
+                      <div className="tech-row">
+                        <span>Citation Guard:</span>
+                        <span className={qaResponse.guard_verdict === 'PASS' ? 'text-emerald' : 'text-amber'}>
+                          {qaResponse.guard_verdict} (Lý do: {qaResponse.guard_reason || 'OK'})
+                        </span>
+                      </div>
+                      <div className="tech-row">
+                        <span>Ontology Shadow Telemetry:</span>
+                        <span>Chế độ: {qaResponse.verification.mode} | Trạng thái: {qaResponse.verification.status}</span>
+                      </div>
+                      <div className="tech-row">
+                        <span>Evidence IDs:</span>
+                        <span>{qaResponse.citations.map(c => c.evidence_id).join(', ') || 'Không có citation'}</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
-
-              {/* Collapsible Technical & Diagnostics Section (Priority 6) */}
-              <div className="tech-details-collapsible">
-                <button
-                  type="button"
-                  className="btn-tech-toggle"
-                  onClick={() => setShowTechDetails(!showTechDetails)}
-                >
-                  <span>Chi tiết kỹ thuật & Chẩn đoán dành cho kiểm định viên</span>
-                  <ChevronRight size={13} className={`toggle-icon ${showTechDetails ? 'open' : ''}`} />
-                </button>
-
-                {showTechDetails && (
-                  <div className="tech-details-body font-mono">
-                    <div className="tech-row">
-                      <span>Pipeline / Mô hình:</span>
-                      <strong>{qaResponse.pipeline} · {qaResponse.generation_model}</strong>
-                    </div>
-                    <div className="tech-row">
-                      <span>Thời gian xử lý:</span>
-                      <span>Truy xuất {qaResponse.timing_ms.retrieval} ms | Sinh phản hồi {qaResponse.timing_ms.generation} ms | Tổng {qaResponse.timing_ms.total} ms</span>
-                    </div>
-                    <div className="tech-row">
-                      <span>Citation Guard:</span>
-                      <span className={qaResponse.guard_verdict === 'PASS' ? 'text-emerald' : 'text-amber'}>
-                        {qaResponse.guard_verdict} (Lý do: {qaResponse.guard_reason || 'OK'})
-                      </span>
-                    </div>
-                    <div className="tech-row">
-                      <span>Ontology Shadow Telemetry:</span>
-                      <span>Chế độ: {qaResponse.verification.mode} | Trạng thái: {qaResponse.verification.status}</span>
-                    </div>
-                    <div className="tech-row">
-                      <span>Evidence IDs:</span>
-                      <span>{qaResponse.citations.map(c => c.evidence_id).join(', ') || 'Không có citation'}</span>
-                    </div>
-                  </div>
-                )}
-              </div>
             </section>
           )}
 
           <div className="results-header-bar">
             <h2 className="results-main-title">
-              {qaResponse && !qaResponse.abstained ? 'Tài liệu & Bằng chứng xác thực' : 'Bằng chứng tài liệu liên quan'}{' '}
+              {qaResponse &&
+              !qaResponse.abstained &&
+              !isSystemErrorResponseType(qaResponse.response_type) &&
+              qaResponse.response_type !== 'OUT_OF_SCOPE' &&
+              qaResponse.response_type !== 'DOCUMENT_RESULTS'
+                ? 'Tài liệu & Bằng chứng xác thực'
+                : 'Bằng chứng tài liệu liên quan'}{' '}
               {searchResponse && <span className="results-count">({searchResponse.results.length})</span>}
             </h2>
             <span className="results-sub-notice">Mọi kết quả đều gắn kèm số trang và liên kết đối chiếu PDF trực tiếp</span>

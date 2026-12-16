@@ -33,6 +33,25 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 15_000):
   }
 }
 
+export interface ConversationTurnRecord {
+  message_id: string
+  role: 'user' | 'assistant' | string
+  content: string
+  resolved_query?: string | null
+  response_type?: string | null
+  doc_ids: string[]
+  created_at: string
+}
+
+export interface ConversationStateResponse {
+  conversation_id: string
+  active_doc_id: string | null
+  active_doc_title: string | null
+  active_entity: string | null
+  active_topic: string | null
+  turns: ConversationTurnRecord[]
+}
+
 export const api = {
   health: () => request<ServiceStatus>('/api/v1/health'),
   stats: () => request<CorpusStats>('/api/v1/stats'),
@@ -42,10 +61,37 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ query, top_k: topK }),
   }),
-  ask: (question: string) => request<QAResponse>('/api/v1/qa', {
+  createConversation: () => request<{ conversation_id: string; session_token: string }>('/api/v1/conversations', {
     method: 'POST',
-    body: JSON.stringify({ question, pipeline: 'r6', verification_mode: 'off', correction_mode: 'off' }),
-  }, 180_000),
+  }),
+  getConversation: (conversationId: string, sessionToken: string) =>
+    request<ConversationStateResponse>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: 'GET',
+        headers: { 'X-Session-Token': sessionToken },
+      }
+    ),
+  clearConversation: (conversationId: string, sessionToken: string) =>
+    request<{ conversation_id: string; cleared: boolean }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: 'DELETE',
+        headers: { 'X-Session-Token': sessionToken },
+      }
+    ),
+  ask: (question: string, conversationId?: string | null, sessionToken?: string | null) =>
+    request<QAResponse>('/api/v1/qa', {
+      method: 'POST',
+      headers: conversationId && sessionToken ? { 'X-Session-Token': sessionToken } : undefined,
+      body: JSON.stringify({
+        question,
+        pipeline: 'r6',
+        verification_mode: 'off',
+        correction_mode: 'off',
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      }),
+    }, 180_000),
   documents: (query = '', type = '', page = 1) => {
     const params = new URLSearchParams({ page: String(page), page_size: '24' })
     if (query) params.set('q', query)

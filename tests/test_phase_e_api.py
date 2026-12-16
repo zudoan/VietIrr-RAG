@@ -44,11 +44,13 @@ def test_phase_e_repository_uses_real_frozen_artifacts():
     status = repository.status()
     assert status["mode"] == "EVIDENCE_SEARCH"
     assert status["answer_generation"] is False
-    assert status["evidence_units"] == 27045
+    assert status["evidence_units"] == 27144
+    assert status["documents"] == 93
+    assert status["corpus_version"] == "V4_R6_FROZEN"
 
     result = repository.search("hồ chứa", top_k=3)
     assert result["answer"] is None
-    assert result["retrieval_method"] == "BM25_B1_FROZEN_CORPUS"
+    assert result["retrieval_method"] == "BM25_V4_CORPUS"
     assert 0 < len(result["results"]) <= 3
     assert all(item["evidence_id"] for item in result["results"])
 
@@ -62,7 +64,7 @@ def test_seed_is_idempotent_and_uses_aggregate_v4_data(tmp_path):
         first = seed_verified_artifacts(session, repository)
         second = seed_verified_artifacts(session, repository)
         assert first == second
-        assert session.query(Document).count() == 89
+        assert session.query(Document).count() == 93
         v4 = session.query(DataQualitySummary).filter_by(version="V4_BATCH_01_09").one()
         assert v4.qa_total == 793
         assert v4.human_gold == 0
@@ -99,7 +101,7 @@ def test_fastapi_contract_and_live_search(tmp_path):
 
         listing = client.get("/api/v1/documents?page_size=5")
         assert listing.status_code == 200
-        assert listing.json()["total"] == 89
+        assert listing.json()["total"] == 93
         assert len(listing.json()["items"]) == 5
 
 
@@ -141,6 +143,6 @@ def test_postgresql_schema_and_seed_roundtrip():
     Base.metadata.create_all(engine)
     with create_session_factory(engine)() as session:
         counts = seed_verified_artifacts(session, PhaseERepository(ROOT))
-        assert counts["documents"] == 89
+        assert counts["documents"] == 93
     Base.metadata.drop_all(engine)
     engine.dispose()

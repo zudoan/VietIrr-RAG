@@ -273,6 +273,10 @@ class HighPerformanceRetriever:
         with open(corpus_dir / "evidence_units_v4.jsonl", "r", encoding="utf-8") as f:
             self.units = [json.loads(line) for line in f if line.strip()]
 
+        from viirr_retrieval.structured_evidence import apply_ocr_overlay
+
+        self.ocr_overlay_sha256 = apply_ocr_overlay(self.workspace, self.units, self.pages)
+
         self.page_ids = [p["page_id"] for p in self.pages]
         self.page_by_id = {p["page_id"]: p for p in self.pages}
         self.page_to_idx = {pid: i for i, pid in enumerate(self.page_ids)}
@@ -285,8 +289,17 @@ class HighPerformanceRetriever:
         # 2. Load BM25
         print("[HP-RETRIEVER] Loading BM25 indexes...")
         page_units = [{**row, "evidence_id": row["page_id"], "unit_type": "PAGE"} for row in self.pages]
-        self.page_bm25 = BM25Retriever(page_units, cache_dir / "bm25_pages.pkl", "cached", 1.5, 0.75)
-        self.region_bm25 = BM25Retriever(self.units, cache_dir / "bm25_regions.pkl", "cached", 1.5, 0.75)
+        if self.ocr_overlay_sha256:
+            ov_tag = self.ocr_overlay_sha256[:12]
+            self.page_bm25 = BM25Retriever(
+                page_units, cache_dir / f"bm25_pages_{ov_tag}.pkl", f"overlay:{self.ocr_overlay_sha256}", 1.5, 0.75
+            )
+            self.region_bm25 = BM25Retriever(
+                self.units, cache_dir / f"bm25_regions_{ov_tag}.pkl", f"overlay:{self.ocr_overlay_sha256}", 1.5, 0.75
+            )
+        else:
+            self.page_bm25 = BM25Retriever(page_units, cache_dir / "bm25_pages.pkl", "cached", 1.5, 0.75)
+            self.region_bm25 = BM25Retriever(self.units, cache_dir / "bm25_regions.pkl", "cached", 1.5, 0.75)
 
         # 3. Load BGE-M3 Dense Embeddings & Model
         print(f"[HP-RETRIEVER] Loading BGE-M3 Dense Embeddings on {device}...")
@@ -685,13 +698,38 @@ class HighPerformanceRetriever:
                 pairs_to_score.append((query, w["text"]))
                 page_window_map.append((c_idx, w))
 
-        # Run batched cross-encoder inference under inference_mode to conserve VRAM
+        # Deduplicate identical window texts to avoid redundant Cross-Encoder passes
+        unique_pairs: list[tuple[str, str]] = []
+        pair_to_uidx: dict[tuple[str, str], int] = {}
+        map_to_uidx: list[int] = []
+        for pair in pairs_to_score:
+            uidx = pair_to_uidx.get(pair)
+            if uidx is None:
+                uidx = len(unique_pairs)
+                pair_to_uidx[pair] = uidx
+                unique_pairs.append(pair)
+            map_to_uidx.append(uidx)
+
+        # Run batched cross-encoder inference under inference_mode + CUDA fp16 autocast
+        # to prevent WDDM shared-memory VRAM thrashing on 16GB GPUs when co-hosted with Ollama.
+        effective_batch = min(batch_size, 16)
+        rerank_device = str(getattr(getattr(self.reranker, "model", None), "device", getattr(self.reranker, "device", "")))
+        use_cuda_fp16 = torch.cuda.is_available() and "cuda" in rerank_device
         with torch.inference_mode():
-            scores = self.reranker.predict(
-                pairs_to_score,
-                batch_size=batch_size,
-                show_progress_bar=False,
-            )
+            if use_cuda_fp16:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    unique_scores = self.reranker.predict(
+                        unique_pairs,
+                        batch_size=effective_batch,
+                        show_progress_bar=False,
+                    )
+            else:
+                unique_scores = self.reranker.predict(
+                    unique_pairs,
+                    batch_size=effective_batch,
+                    show_progress_bar=False,
+                )
+        scores = [float(unique_scores[uidx]) for uidx in map_to_uidx]
 
         # Aggregate window scores per page
         cand_window_scores: dict[int, list[tuple[float, dict[str, Any]]]] = {i: [] for i in range(len(pool))}
@@ -777,12 +815,15 @@ class HighPerformanceRetriever:
         if not table_aware:
             return allocated[:max_units]
 
+        from viirr_retrieval.structured_evidence import _requested_attributes_from_query
+
         intent = self.query_guide.understand(query)
         requested_entities = sum(
             1 for fact_entity in {normalize_vietnamese(f.entity) for f in self.table_resolver.facts}
             if fact_entity and fact_entity in normalize_vietnamese(query)
         )
-        max_table_facts = min(3, max(1, requested_entities))
+        requested_attrs = len(_requested_attributes_from_query(query))
+        max_table_facts = min(5, max(1, requested_entities, requested_attrs))
         resolved = self.table_resolver.resolve(
             query,
             reranked_pages[:5],

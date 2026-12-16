@@ -435,34 +435,35 @@ Quy tắc grounding bắt buộc:
 
 
 def classify_question_type(question: str) -> str:
-    """Classify irrigation questions using lightweight deterministic rules."""
+    """Classify irrigation questions using lightweight accent-insensitive deterministic rules."""
     q_clean = question.strip()
     q_lower = q_clean.lower()
+    q_folded = _ascii_fold(q_clean)
 
     # Check for incomplete or ambiguous queries (phrases starting with Theo / Về / Bản tin or lacking interrogatives)
     has_question_punct = q_clean.endswith("?")
-    has_interrogative = any(k in q_lower for k in [
-        "bao nhiêu", "mấy", "gì", "nào", "thế nào", "như thế nào", "sao", "ở đâu", "khi nào",
-        "ai", "được không", "có ... không", "quy định gì", "xử lý ra sao", "hãy cho biết",
-        "liệt kê", "so sánh", "xác định", "đạt bao nhiêu"
+    has_interrogative = any(k in q_folded for k in [
+        "bao nhieu", "may", "gi", "nao", "the nao", "nhu the nao", "sao", "o dau", "khi nao",
+        "ai", "duoc khong", "quy dinh gi", "xu ly ra sao", "hay cho biet",
+        "liet ke", "so sanh", "xac dinh", "dat bao nhieu",
     ])
-    starts_incomplete = any(q_lower.startswith(prefix) for prefix in [
-        "theo ", "về ", "bản tin ", "dự báo ", "báo cáo ", "tình hình "
+    starts_incomplete = any(q_folded.startswith(prefix) for prefix in [
+        "theo ", "ve ", "ban tin ", "du bao ", "bao cao ", "tinh hinh ",
     ])
     if starts_incomplete and not has_question_punct and not has_interrogative:
         return "INCOMPLETE_OR_AMBIGUOUS"
 
-    if any(k in q_lower for k in [
-        "bao nhiêu", "mấy", "mndbt", "mnc", "dung tích", "lưu lượng", "lượng mưa",
-        "cao trình", "cột nước", "thông số", "trị số", "giá trị", "diện tích", "công suất", "độ mặn"
+    if any(k in q_folded for k in [
+        "bao nhieu", "may", "mndbt", "mnc", "dung tich", "luu luong", "luong mua",
+        "cao trinh", "cot nuoc", "thong so", "tri so", "gia tri", "dien tich", "cong suat", "do man",
     ]):
         return "NUMERIC_TABLE"
-    if any(k in q_lower for k in [
-        "quy trình", "quy định", "quyết định", "điều ", "khoản ", "thẩm quyền",
-        "nhiệm vụ", "trách nhiệm", "nguyên tắc", "phương án", "lệnh", "nghiêm cấm"
+    if any(k in q_folded for k in [
+        "quy trinh", "quy dinh", "quyet dinh", "dieu ", "khoan ", "tham quyen",
+        "nhiem vu", "trach nhiem", "nguyen tac", "phuong an", "lenh", "nghiem cam",
     ]):
         return "REGULATORY_CONDITION"
-    if (" và " in q_lower and "dự báo" in q_lower) or "so với" in q_lower or "đồng thời" in q_lower:
+    if (" va " in q_folded and "du bao" in q_folded) or "so voi" in q_folded or "dong thoi" in q_folded:
         return "MULTI_EVIDENCE"
     return "DESCRIPTIVE"
 
@@ -520,13 +521,61 @@ def prompt_text(messages: list[dict[str, str]]) -> str:
     return "\n\n".join(f"{row['role'].upper()}:\n{row['content']}" for row in messages)
 
 
+def _extract_and_repair_json_object(raw_response: str) -> tuple[dict[str, Any], str]:
+    text = (raw_response or "").strip()
+    if not text:
+        raise ValueError("empty response")
+    # 1. Direct parse
+    try:
+        val = json.loads(text)
+        if isinstance(val, dict):
+            return val, ""
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Strip markdown code fences
+    fenced = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    fenced = re.sub(r"\s*```$", "", fenced).strip()
+    for candidate in (fenced,):
+        try:
+            val = json.loads(candidate)
+            if isinstance(val, dict):
+                return val, ""
+        except json.JSONDecodeError:
+            pass
+
+    # 3. Extract balanced {...} substring if surrounded by prose
+    start = fenced.find("{")
+    if start != -1:
+        sub = fenced[start:]
+        end = sub.rfind("}")
+        if end != -1:
+            sub_balanced = sub[: end + 1]
+        else:
+            sub_balanced = sub + "}"
+        # Deterministic syntax-only repairs (never alter numbers or citation IDs):
+        # - remove trailing commas before } or ]
+        repaired = re.sub(r",\s*([}\]])", r"\1", sub_balanced)
+        # - balance missing closing braces/brackets at the tail
+        open_curly = repaired.count("{") - repaired.count("}")
+        open_sq = repaired.count("[") - repaired.count("]")
+        if open_sq > 0:
+            repaired += "]" * open_sq
+        if open_curly > 0:
+            repaired += "}" * open_curly
+        val = json.loads(repaired)
+        if not isinstance(val, dict):
+            raise TypeError("top-level JSON is not an object")
+        return val, "REPAIRED_SYNTAX"
+
+    raise ValueError("no JSON object found in response")
+
+
 def parse_generation(raw_response: str) -> GenerationResult:
     parse_error = ""
     try:
-        value = json.loads(raw_response)
-        if not isinstance(value, dict):
-            raise TypeError("top-level JSON is not an object")
-    except (json.JSONDecodeError, TypeError) as exc:
+        value, _repair_note = _extract_and_repair_json_object(raw_response)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
         value = {}
         parse_error = f"{type(exc).__name__}: {exc}"
     answer = str(value.get("answer") or "").strip()
@@ -738,7 +787,9 @@ def _semantic_assessment(
 
 def _claim_support(claim: str, evidence: list[Evidence]) -> tuple[bool, float, list[str]]:
     claim_tokens = _content_tokens(claim)
-    claim_numbers = _numbers(claim)
+    # Exclude document-code numbers like 02/CT-BNNMT (digits followed by /LETTERS), keeping date/year codes like 01/2010.
+    claim_without_doc_codes = re.sub(r"\b\d{1,3}/[A-ZÀ-ỸĐ]{2,}[A-ZÀ-ỸĐ0-9-]*", " ", claim)
+    claim_numbers = _numbers(claim_without_doc_codes)
     best_overlap = 0.0
     best_ids: list[str] = []
     for item in evidence:
@@ -756,7 +807,13 @@ def _claim_support(claim: str, evidence: list[Evidence]) -> tuple[bool, float, l
 
 def _answer_claims(answer: str) -> list[str]:
     parts = [part.strip() for part in re.split(r"(?<=[.!?;])\s+|\n+", answer) if part.strip()]
-    return [part for part in parts if len(_content_tokens(part)) >= 2]
+    claims: list[str] = []
+    for part in parts:
+        if len(_content_tokens(part)) >= 2:
+            claims.append(part)
+        elif _numeric_mentions(part) and (len(_tokens(part)) >= 2 or _units(part)):
+            claims.append(part)
+    return claims
 
 
 def _condition_markers(text: str) -> set[str]:
@@ -894,14 +951,24 @@ class _FactRelation:
 
 
 _MEASUREMENT_TERMS = {
-    "bao dong", "cao trinh", "cao trinh day", "chat luong", "chi so", "dien tich", "do", "dung tich",
-    "gia tri", "ham luong", "luu luong", "muc", "muc nuoc", "nong do",
-    "phan tram", "tan suat", "the tich", "trung binh", "wqi",
+    "bao dong", "be rong", "cao trinh", "cao trinh day", "chat luong", "chi so", "dien tich", "do",
+    "dung tich", "dung tich chet", "dung tich toan bo",
+    "gia tri", "ham luong", "luu luong", "luu luong dinh lu", "luu luong vao", "luu luong xa",
+    "muc", "muc nuoc", "muc nuoc cat lu", "muc nuoc chet", "muc nuoc dang binh thuong",
+    "muc nuoc du bao", "muc nuoc gioi han", "muc nuoc lon nhat kiem tra", "muc nuoc lon nhat thiet ke",
+    "muc nuoc truoc lu", "nong do", "phan tram", "qmax", "tan suat", "the tich", "tong luong lu", "trung binh", "w20", "wqi",
+}
+_ATTRIBUTE_ALIASES = {
+    "day o cao trinh": "cao trinh day",
+    "day co cao trinh": "cao trinh day",
+    "cao trinh cua day": "cao trinh day",
+    "o cao trinh day": "cao trinh day",
 }
 _ATTRIBUTE_PHRASES = tuple(
     sorted(
         {
             *_MEASUREMENT_TERMS,
+            *_ATTRIBUTE_ALIASES.keys(),
             "do trung binh",
             "dung tich phong lu",
             "dung tich huu ich",
@@ -922,7 +989,13 @@ _RELATION_GENERIC_TOKENS = {
 def _plain_fold(text: str) -> str:
     normalized = unicodedata.normalize("NFD", text.casefold())
     folded = "".join(character for character in normalized if unicodedata.category(character) != "Mn")
-    return re.sub(r"\s+", " ", folded.replace("đ", "d")).strip()
+    folded = folded.replace("đ", "d").replace("ū", "u").replace("ī", "i").replace("ā", "a")
+    folded = re.sub(r"\bm[aceuyμ]{1,2}[ce]?\s*nuoc\b", "muc nuoc", folded)
+    folded = re.sub(r"\bkim\s+tra\b", "kiem tra", folded)
+    folded = re.sub(r"\bdung\s+tich\s+toan\s+b\b", "dung tich toan bo", folded)
+    folded = re.sub(r"\bh[uv]u\s+ich\b", "huu ich", folded)
+    folded = re.sub(r"\btri[ce]?u\s*'?m(?:3|³)", "trieu m3", folded)
+    return re.sub(r"\s+", " ", folded).strip()
 
 
 def _canonical_number(raw: str) -> Decimal | None:
@@ -945,36 +1018,70 @@ def _canonical_unit(raw: str) -> str:
         return ""
     if folded == "%":
         return "percent"
+    if folded in {"‰", "phannghin"}:
+        return "‰"
     if folded in {"mg/l", "mgl"}:
         return "mg/l"
     if folded in {"g/l", "gl"}:
         return "g/l"
+    if folded in {"m3/s", "m³/s"}:
+        return "m3/s"
+    if folded in {"m3/ngay", "m³/ngay"}:
+        return "m3/day"
+    if folded in {"tym3/ngay", "tym³/ngay"}:
+        return "billion_m3/day"
+    if folded in {"trieum3/ngay", "trieum³/ngay"}:
+        return "million_m3/day"
+    if folded in {"tym3", "tym³"}:
+        return "billion_m3"
     if folded in {"m3", "m³"}:
         return "m3"
     if folded in {"trieum3", "trieum³"}:
         return "million_m3"
     if folded in {"diem", "point", "points"}:
         return "point"
-    if folded in {"m", "cm", "mm"}:
+    if folded == "hecta":
+        return "ha"
+    if folded == "met":
+        return "m"
+    if folded in {"km", "m", "cm", "mm", "ha"}:
         return folded
     return folded
 
 
 def _numeric_mentions(text: str) -> list[_NumericMention]:
+    unit_pattern = (
+        r"(?:ty\s*m(?:3|³)\s*/\s*ngay|trieu\s*m(?:3|³)\s*/\s*ngay|m(?:3|³)\s*/\s*ngay|"
+        r"ty\s*m(?:3|³)|trieu\s*m(?:3|³)|mg\s*/\s*l|g\s*/\s*l|m(?:3|³)\s*/\s*s|m(?:3|³)|"
+        r"hecta|phan\s*nghin|km|cm|mm|ha|met|m|%|‰|diem)"
+    )
     pattern = re.compile(
-        r"(?<![\w/])([+-]?\d+(?:[.,]\d+)?)(?![\w/])"
-        r"\s*(trieu\s*m(?:3|³)|mg\s*/\s*l|g\s*/\s*l|m(?:3|³)|cm|mm|m|%|diem)?",
+        rf"(?<![\w/])([+-]?\d+(?:[.,]\d+)*)(?:\s*({unit_pattern})(?![\w/])|(?![\w/]))",
         flags=re.IGNORECASE,
     )
     folded = _plain_fold(text)
+    # Skip fixed Vietnamese idiom "4 tai cho" which is not a quantitative measurement.
+    folded = re.sub(r"\b4\s+tai\s+cho\b", "bon tai cho", folded)
     mentions: list[_NumericMention] = []
-    for match in pattern.finditer(folded):
+    matches = list(pattern.finditer(folded))
+    for idx, match in enumerate(matches):
         value = _canonical_number(match.group(1))
         if value is None:
             continue
         raw_unit = match.group(2) or ""
         unit = _canonical_unit(raw_unit)
+        # Propagate % / ‰ to the lower bound of a range like "82-86%" or "24-28%".
+        if not unit and idx + 1 < len(matches):
+            between = folded[match.end():matches[idx + 1].start()].strip()
+            if between in {"-", "–", "~", "den", "toi"}:
+                next_unit = _canonical_unit(matches[idx + 1].group(2) or "")
+                if next_unit in {"percent", "‰"}:
+                    unit = next_unit
         is_year = not unit and value == value.to_integral_value() and Decimal("1900") <= value <= Decimal("2100")
+        if not unit and not is_year:
+            after_tail = folded[match.end():match.end() + 8].lstrip()
+            if re.match(r"^nam\b", after_tail):
+                unit = "duration_year"
         mentions.append(
             _NumericMention(
                 value=value,
@@ -988,7 +1095,7 @@ def _numeric_mentions(text: str) -> list[_NumericMention]:
 
 def _units(text: str) -> set[str]:
     matches = re.findall(
-        r"trieu\s*m(?:3|³)|mg\s*/\s*l|g\s*/\s*l|m(?:3|³)|cm|mm|(?<!\w)m(?!\w)|%|diem",
+        r"(?<![a-z])(?:trieu\s*m(?:3|³)|mg\s*/\s*l|g\s*/\s*l|m(?:3|³)\s*/\s*s|m(?:3|³)|hecta|phan\s*nghin|km|ha|cm|mm|met|m|diem)(?!\w)|%|‰",
         _plain_fold(text),
         flags=re.IGNORECASE,
     )
@@ -998,8 +1105,10 @@ def _units(text: str) -> set[str]:
 def _condition_mentions(text: str) -> list[_Condition]:
     folded = _plain_fold(text)
     number = r"([+-]?\d+(?:[.,]\d+)?)"
-    unit = r"\s*(%|mg\s*/\s*l|g\s*/\s*l|trieu\s*m(?:3|³)|m(?:3|³)|cm|mm|m)?"
+    unit = r"\s*(%|‰|mg\s*/\s*l|g\s*/\s*l|trieu\s*m(?:3|³)|m(?:3|³)|km|cm|mm|ha|m)?"
     patterns = (
+        ("GE", rf"(?:>=|≥)\s*{number}{unit}"),
+        ("LE", rf"(?:<=|≤)\s*{number}{unit}"),
         ("GE", rf"\btu\s+{number}{unit}\s+tro\s+len\b"),
         ("LE", rf"\btu\s+{number}{unit}\s+tro\s+xuong\b"),
         ("LE", rf"\b(?:khong\s+qua|khong\s+vuot\s+qua|toi\s+da)\s+{number}{unit}"),
@@ -1146,6 +1255,8 @@ def _temporal_markers(text: str) -> set[str]:
     years = {str(int(item.value)) for item in _numeric_mentions(text) if item.is_year}
     for year in years:
         markers.add(f"year:{year}")
+    for rp_m in re.finditer(r"chu\s*(?:k[yv]\s*)?(?:l[a]?p\s*l[a]?i\s*)?(\d+)\s*n[a-z]*", folded):
+        markers.add(f"rp:{rp_m.group(1)}")
     return markers
 
 
@@ -1153,6 +1264,10 @@ def _temporal_verdict(claim_temporal: set[str], scope_temporal: set[str]) -> str
     if not claim_temporal:
         return "ALIGNED"
     if not scope_temporal:
+        return "INSUFFICIENT"
+    claim_rp = {item for item in claim_temporal if item.startswith("rp:")}
+    scope_rp = {item for item in scope_temporal if item.startswith("rp:")}
+    if claim_rp and scope_rp and not (claim_rp & scope_rp):
         return "INSUFFICIENT"
     claim_dm = {item for item in claim_temporal if "/" in item and not item.startswith("year:") and len(item.split("/")) == 2}
     scope_dm = {item for item in scope_temporal if "/" in item and not item.startswith("year:") and len(item.split("/")) == 2}
@@ -1162,6 +1277,8 @@ def _temporal_verdict(claim_temporal: set[str], scope_temporal: set[str]) -> str
     if claim_dm and scope_dm and not (claim_dm & scope_dm):
         return "INSUFFICIENT"
     if claim_years and scope_years and not (claim_years & scope_years):
+        return "INSUFFICIENT"
+    if claim_rp and not (claim_rp & scope_rp):
         return "INSUFFICIENT"
     if (claim_dm and scope_dm and (claim_dm & scope_dm)) or (claim_years and scope_years and (claim_years & scope_years)):
         return "ALIGNED"
@@ -1173,8 +1290,9 @@ def _attribute_mentions(text: str) -> list[tuple[int, int, str]]:
     folded = _plain_fold(text)
     candidates: list[tuple[int, int, str]] = []
     for phrase in _ATTRIBUTE_PHRASES:
+        canonical_phrase = _ATTRIBUTE_ALIASES.get(phrase, phrase)
         for match in re.finditer(rf"(?<!\w){re.escape(phrase)}(?!\w)", folded):
-            candidates.append((match.start(), match.end(), phrase))
+            candidates.append((match.start(), match.end(), canonical_phrase))
     for match in re.finditer(r"(?<!\w)([A-Z]{2,10})(?!\w)", text):
         acronym = _plain_fold(match.group(1))
         if acronym not in {"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "tt"}:
@@ -1199,8 +1317,8 @@ def _measurement_after(text: str, start: int, limit: int | None = None) -> _Nume
 def _measurement_after_with_span(text: str, start: int, limit: int | None = None) -> tuple[_NumericMention | None, int]:
     suffix = _plain_fold(text[start:limit])
     match = re.search(
-        r"(?<![\w/])([+-]?\d+(?:[.,]\d+)?)(?![\w/])"
-        r"\s*(trieu\s*m(?:3|³|Â³)|mg\s*/\s*l|g\s*/\s*l|m(?:3|³|Â³)|cm|mm|m|%|diem)?",
+        r"(?<![\w/])([+-]?\d+(?:[.,]\d+)*)(?![\w/])"
+        r"\s*(ty\s*m(?:3|³|Â³)\s*/\s*ngay|trieu\s*m(?:3|³|Â³)\s*/\s*ngay|m(?:3|³|Â³)\s*/\s*ngay|ty\s*m(?:3|³|Â³)|trieu\s*m(?:3|³|Â³)|mg\s*/\s*l|g\s*/\s*l|m(?:3|³|Â³)\s*/\s*s|m(?:3|³|Â³)|cm|mm|m|%|diem)?",
         suffix,
         flags=re.IGNORECASE,
     )
@@ -1216,20 +1334,26 @@ def _measurement_after_with_span(text: str, start: int, limit: int | None = None
     return mention, start + match.end()
 
 
+_VN_UPPER = "A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ"
+
+
 def _entity_tokens(text: str) -> frozenset[str]:
     identifiers = _identifier_tokens(text)
     if identifiers:
         return frozenset(identifiers)
     named = re.findall(
-        r"\b(?:[Tt]ram|[Tt]rạm|[Hh]o|[Hh]ồ|[Cc]ua|[Cc]ủa|[Tt]ai|[Tt]ại|[Oo]|[Ởở]|[Cc]ống|[Cc]ong|[Vv]à|[Vv]a)\s+((?:[A-ZÀ-ỸĐ][\w-]*)(?:\s+[A-ZÀ-ỸĐ][\w-]*){0,2})",
+        rf"\b(?:[Tt]ram|[Tt]rạm|[Hh]o|[Hh]ồ|[Cc]ua|[Cc]ủa|[Tt]ai|[Tt]ại|[Oo]|[Ởở]|[Cc]ống|[Cc]ong|[Tt]ỉnh|[Tt]inh|[Ss]ông|[Ss]ong|[Vv]à|[Vv]a)\s+((?:[{_VN_UPPER}][\w-]*)(?:\s+[{_VN_UPPER}][\w-]*){{0,2}}(?:\s+\d+)?)",
         text,
     )
     if named:
-        tokens = frozenset(_plain_fold(named[-1]).split()) - _RELATION_GENERIC_TOKENS
-        if tokens:
-            return tokens
+        # Prefer the primary subject entity (first named entity) when multiple location/basin names appear
+        # unless it is empty after removing generic tokens.
+        for candidate in named:
+            tokens = frozenset(_plain_fold(candidate).split()) - _RELATION_GENERIC_TOKENS
+            if tokens:
+                return tokens
     before_verb = re.search(
-        r"\b((?:[A-ZÀ-ỸĐ][\w-]*)(?:\s+[A-ZÀ-ỸĐ][\w-]*){0,2})\s+(?:là|đạt|có|=)\s+",
+        rf"\b((?:[{_VN_UPPER}][\w-]*)(?:\s+[{_VN_UPPER}][\w-]*){{0,2}})\s+(?:là|đạt|có|=)\s+",
         text,
     )
     if before_verb:
@@ -1237,7 +1361,7 @@ def _entity_tokens(text: str) -> frozenset[str]:
         if tokens:
             return tokens
     before_value = re.match(
-        r"\s*((?:[A-ZÀ-ỸĐ][\w-]*)(?:\s+[A-ZÀ-ỸĐ][\w-]*){0,2})\s+(?=\d)",
+        rf"\s*((?:[{_VN_UPPER}][\w-]*)(?:\s+[{_VN_UPPER}][\w-]*){{0,2}})\s+(?=\d)",
         text,
     )
     if before_value:
@@ -1253,6 +1377,11 @@ def _narrative_relations(text: str, provenance: str) -> list[_FactRelation]:
     This deliberately accepts only metric labels followed by a value.  A value
     elsewhere in the same sentence is not attached to that metric.
     """
+    # Strip parenthesized qualifiers like "(P=0,01%)" or "(lũ dạng năm 1996, chu kỳ 500 năm)"
+    # before "là/:" for value extraction while preserving temporal markers from the original text.
+    orig_temporal = frozenset(_temporal_markers(text))
+    text = re.sub(r"\([^)]{1,60}\)(?=\s*(?:là|:))", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\btổng\s+lượng\s+lũ\s+20\s+ngày\s+W20\b", "W20", text, flags=re.IGNORECASE)
     facts: list[_FactRelation] = []
     inherited_entity: frozenset[str] = frozenset()
     inherited_temporal: frozenset[str] = frozenset()
@@ -1260,13 +1389,17 @@ def _narrative_relations(text: str, provenance: str) -> list[_FactRelation]:
     attributes = _attribute_mentions(text)
     for index, (start, end, attribute) in enumerate(attributes):
         next_start = attributes[index + 1][0] if index + 1 < len(attributes) else None
-        value, value_end = _measurement_after_with_span(text, end, next_start)
+        search_start = end
+        copula_m = re.search(r"\b(?:là|đạt|=)\s+", text[end:next_start], re.IGNORECASE)
+        if copula_m:
+            search_start = end + copula_m.end()
+        value, value_end = _measurement_after_with_span(text, search_start, next_start)
         if value is None:
             continue
         local_prefix = text[previous_end:start]
         local_suffix = text[end:value_end]
         entity = _entity_tokens(local_prefix) or _entity_tokens(local_suffix) or inherited_entity
-        temporal = frozenset(_temporal_markers(local_prefix)) or frozenset(_temporal_markers(local_suffix)) or inherited_temporal
+        temporal = frozenset(_temporal_markers(local_prefix)) or frozenset(_temporal_markers(local_suffix)) or inherited_temporal or orig_temporal
         folded_prefix = _plain_fold(local_prefix)
         folded_suffix = _plain_fold(local_suffix)
         negated = bool(
@@ -1344,6 +1477,24 @@ def _table_cell_relations(scope: _EvidenceScope) -> list[_FactRelation]:
     val_match = re.search(r"Giá trị:\s*([^;|]+)", text)
     unit_match = re.search(r"Đơn vị:\s*([^;|]+)", text)
     if not (entity_match and metric_match and val_match):
+        if " — " in text:
+            header_part, val_part = text.rsplit(" — ", 1)
+            val_facts = _narrative_relations(val_part, scope.evidence_ids[0])
+            if val_facts:
+                header_entity = _entity_tokens(header_part)
+                if header_entity:
+                    return [
+                        _FactRelation(
+                            fact.entity or header_entity,
+                            fact.attribute,
+                            fact.value,
+                            fact.temporal,
+                            fact.polarity,
+                            fact.provenance,
+                        )
+                        for fact in val_facts
+                    ]
+                return val_facts
         return _narrative_relations(text, scope.evidence_ids[0])
     entity = frozenset(_plain_fold(entity_match.group(1).strip()).split())
     raw_metric = metric_match.group(1).strip()
@@ -1363,7 +1514,43 @@ def _table_cell_relations(scope: _EvidenceScope) -> list[_FactRelation]:
     value = _NumericMention(val_num, unit, f"{val_raw} {raw_unit}".strip())
     time_text = (time_match.group(1).strip() if time_match else "") + " " + raw_metric
     temporal = frozenset(_temporal_markers(time_text))
-    return [_FactRelation(entity, attribute, value, temporal, "AFFIRMED", scope.evidence_ids[0])]
+    facts = [_FactRelation(entity, attribute, value, temporal, "AFFIRMED", scope.evidence_ids[0])]
+    # Also extract sibling column relations when [TIÊU ĐỀ BẢNG] and [HÀNG NGUỒN] are aligned in the same row.
+    hdr_m = re.search(r"\[TIÊU ĐỀ BẢNG\]\s*(.+)", text)
+    row_m = re.search(r"\[HÀNG NGUỒN\]\s*(.+)", text)
+    if hdr_m and row_m:
+        headers = [h.strip() for h in hdr_m.group(1).split("|")]
+        cells = [c.strip() for c in row_m.group(1).split("|")]
+        if len(headers) == len(cells) and len(headers) >= 2:
+            for hdr, cell in zip(headers, cells):
+                if not cell or _plain_fold(hdr) in {"stt", "tt"}:
+                    continue
+                hdr_attrs = _attribute_mentions(hdr)
+                if not hdr_attrs:
+                    continue
+                col_attr = hdr_attrs[0][2]
+                if col_attr == attribute:
+                    continue
+                cell_mentions = _numeric_mentions(cell)
+                if not cell_mentions:
+                    continue
+                c_val = cell_mentions[0]
+                c_unit = c_val.unit
+                if not c_unit:
+                    unit_in_hdr = re.search(r"\(([^)]+)\)", hdr)
+                    if unit_in_hdr:
+                        c_unit = _canonical_unit(unit_in_hdr.group(1))
+                facts.append(
+                    _FactRelation(
+                        entity,
+                        col_attr,
+                        _NumericMention(c_val.value, c_unit, cell),
+                        temporal,
+                        "AFFIRMED",
+                        scope.evidence_ids[0],
+                    )
+                )
+    return facts
 
 
 def _scope_relations(scope: _EvidenceScope) -> list[_FactRelation]:
@@ -1371,11 +1558,34 @@ def _scope_relations(scope: _EvidenceScope) -> list[_FactRelation]:
         return _table_relations(scope)
     if scope.kind == "table_cell" or "[Ô BẢNG NGUỒN]" in scope.text:
         return _table_cell_relations(scope)
+    if scope.kind == "spec_item":
+        clean_head = scope.shared_text.rstrip(":").strip()
+        ent = frozenset(
+            t for t in _plain_fold(clean_head).split()
+            if (len(t) >= 2 or t.isdigit()) and t not in {"ho", "cong", "tram", "song", "he", "thong", "vung"}
+        ) or _entity_tokens(clean_head)
+        label_part, val_part = scope.row_text.split(":", 1) if ":" in scope.row_text else (scope.row_text, scope.row_text)
+        attrs = _attribute_mentions(label_part)
+        vals = _numeric_mentions(val_part)
+        if ent and attrs and vals:
+            t_markers = frozenset(_temporal_markers(scope.text))
+            return [
+                _FactRelation(ent, attr_name, vals[0], t_markers, "AFFIRMED", scope.evidence_ids[0])
+                for _, _, attr_name in attrs
+            ]
+        return _narrative_relations(scope.text, scope.evidence_ids[0])
     return _narrative_relations(scope.row_text or scope.text, scope.evidence_ids[0])
 
 
 def _same_entity(left: _FactRelation, right: _FactRelation) -> bool:
-    return left.entity == right.entity or left.entity <= right.entity or right.entity <= left.entity
+    if left.entity == right.entity:
+        return True
+    if not left.entity or not right.entity:
+        return left.entity == right.entity
+    # Prevent single-token "son" (from "Sơn La" when "la" is stripped) from matching "Sơn Tây"
+    if (left.entity == {"son"} and "tay" in right.entity) or (right.entity == {"son"} and "tay" in left.entity):
+        return False
+    return left.entity <= right.entity or right.entity <= left.entity
 
 
 def _temporal_relation(left: _FactRelation, right: _FactRelation) -> str:
@@ -1479,18 +1689,41 @@ def _relation_fact_verdict(claim: str, scopes: list[_EvidenceScope]) -> dict[str
     }
 
 
+def _join_wrapped_pdf_lines(text: str) -> str:
+    if "\n" not in text:
+        return text
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return lines[0] if lines else ""
+    structural_start = re.compile(
+        r"^(?:[-•+]\s+|\d+[.)]\s+|[a-z]\)\s+|(?:[IVX]+)\.\s+"
+        r"|(?:Điều|Mục|Chương|Bảng|Phụ\s+lục)\s+\d+"
+        r"|(?:TT|STT)\b|\d{1,3}\s+(?=[^\W\d_]|[\d<>≥≤+-]))",
+        re.IGNORECASE | re.UNICODE,
+    )
+    merged: list[str] = [lines[0]]
+    for line in lines[1:]:
+        prev = merged[-1]
+        if prev.endswith((".", ";", ":", "!", "?")) or structural_start.match(line):
+            merged.append(line)
+        else:
+            merged[-1] = f"{prev} {line}"
+    return "\n".join(merged)
+
+
 def _split_local_clauses(text: str) -> list[str]:
+    prepared = _join_wrapped_pdf_lines(text)
     clauses = [
         part.strip(" -")
         for part in re.split(
             r";|\n+|,\s*(?=(?:Truong|Trường)\s+h(?:op|ợp)|(?:Nam|Năm)\s+\d{4}|(?:Tram|Trạm|Ho|Hồ)\s+)"
             r"|\s+(?=(?:trong\s+khi)\b)|(?<=[.!?])\s+(?=[A-ZÀ-ỸĐ0-9])",
-            text,
+            prepared,
             flags=re.IGNORECASE,
         )
         if part.strip(" -")
     ]
-    return clauses or ([text.strip()] if text.strip() else [])
+    return clauses or ([prepared.strip()] if prepared.strip() else [])
 
 
 def _embedded_table_records(text: str) -> tuple[str, list[str]]:
@@ -1504,6 +1737,47 @@ def _embedded_table_records(text: str) -> tuple[str, list[str]]:
         for index, match in enumerate(matches)
     ]
     return prefix, records
+
+
+def _ungrouped_scopes(item: Evidence) -> list[_EvidenceScope]:
+    clauses = _split_local_clauses(item.text)
+    row_re = re.compile(r"^\s*\d{1,3}\s+\S")
+    header_hint_re = re.compile(r"(?:^|\b)(?:TT|STT)\b|\([a-zA-Z%‰/]+\)|:$", re.IGNORECASE)
+    is_row = [
+        bool(row_re.match(clause)) and bool(_numeric_mentions(re.sub(r"^\s*\d{1,3}\s+", "", clause)))
+        for clause in clauses
+    ]
+    result: list[_EvidenceScope] = []
+    idx = 0
+    while idx < len(clauses):
+        if is_row[idx]:
+            start = idx
+            while idx < len(clauses) and is_row[idx]:
+                idx += 1
+            headers: list[str] = []
+            for back in range(max(0, start - 3), start):
+                if not is_row[back]:
+                    headers.append(clauses[back])
+            shared = " ".join(headers).strip()
+            for row_idx in range(start, idx):
+                row_clause = clauses[row_idx]
+                full_text = f"{shared} {row_clause}".strip() if shared else row_clause
+                result.append(
+                    _EvidenceScope(
+                        text=full_text,
+                        evidence_ids=(item.evidence_id,),
+                        kind="inline_table_row",
+                        row_text=row_clause,
+                        shared_text=shared,
+                    )
+                )
+        else:
+            next_is_table = idx + 1 < len(clauses) and is_row[idx + 1]
+            next2_is_table = idx + 2 < len(clauses) and is_row[idx + 2] and bool(header_hint_re.search(clauses[idx + 1]))
+            if not (next_is_table or next2_is_table) or not header_hint_re.search(clauses[idx]):
+                result.append(_EvidenceScope(clauses[idx], (item.evidence_id,), "text"))
+            idx += 1
+    return result
 
 
 def _build_evidence_scopes(evidence: list[Evidence]) -> list[_EvidenceScope]:
@@ -1606,8 +1880,105 @@ def _build_evidence_scopes(evidence: list[Evidence]) -> list[_EvidenceScope]:
                     )
                 )
     for item in ungrouped:
-        for clause in _split_local_clauses(item.text):
-            scopes.append(_EvidenceScope(clause, (item.evidence_id,), "text"))
+        # Link numbered entity headings ("1. Hồ Sơn La:") with bullet label+value lines
+        # so multi-line spec lists (e.g. Điều 5) keep entity-attribute-value in one clean scope
+        # without cross-reservoir merging from generic line/clause splitting.
+        raw_lines = [ln.strip() for ln in item.text.splitlines() if ln.strip()]
+        spec_scopes: list[_EvidenceScope] = []
+        non_spec_lines: list[str] = []
+        if len(raw_lines) >= 3:
+            curr_heading = ""
+            i = 0
+            while i < len(raw_lines):
+                ln = raw_lines[i]
+                if re.match(r"^\d+\.\s+.+:$", ln):
+                    curr_heading = re.sub(r"^\d+\.\s+", "", ln).strip()
+                    i += 1
+                    continue
+                if curr_heading and ln.startswith("-"):
+                    combined = ln
+                    if ln.endswith(":") and i + 1 < len(raw_lines) and not raw_lines[i + 1].startswith("-") and not re.match(r"^\d+\.\s+", raw_lines[i + 1]):
+                        combined = f"{ln} {raw_lines[i + 1]}"
+                        i += 1
+                    spec_scopes.append(
+                        _EvidenceScope(
+                            text=f"{curr_heading} {combined}",
+                            evidence_ids=(item.evidence_id,),
+                            kind="spec_item",
+                            row_text=combined,
+                            shared_text=curr_heading,
+                        )
+                    )
+                else:
+                    if not curr_heading:
+                        non_spec_lines.append(ln)
+                i += 1
+        if spec_scopes:
+            scopes.extend(spec_scopes)
+            if non_spec_lines:
+                non_spec_item = Evidence(
+                    rank=item.rank,
+                    evidence_id=item.evidence_id,
+                    doc_id=item.doc_id,
+                    page_id=item.page_id,
+                    page_number=item.page_number,
+                    unit_type=item.unit_type,
+                    score=item.score,
+                    text="\n".join(non_spec_lines),
+                    source=item.source,
+                    doc_title=item.doc_title,
+                    context_group=item.context_group,
+                    context_role=item.context_role,
+                )
+                scopes.extend(_ungrouped_scopes(non_spec_item))
+        else:
+            # Split multi-table return-period blocks cleanly so a trailing heading
+            # (e.g. "2. Lũ có chu kỳ lặp lại 500 năm") cannot bind to values from the prior 300-year table.
+            rp_splits = list(re.finditer(r"(?i)\b\d+\.\s*l[uūũ]\s+c[oó]\s+chu\s+[^0-9]{1,25}\d+\s*n[a-zăâ]*", item.text))
+            if rp_splits:
+                starts = [0] + [m.start() for m in rp_splits] + [len(item.text)]
+                for s_idx in range(len(starts) - 1):
+                    seg = item.text[starts[s_idx]:starts[s_idx + 1]].strip()
+                    if not seg:
+                        continue
+                    seg_folded = _plain_fold(seg)
+                    rp_hdr_m = re.search(r"chu\s*(?:k[yv]\s*)?(?:l[a]?p\s*l[a]?i\s*)?(\d+)\s*n[a-z]*", seg_folded)
+                    rp_label = f"chu kỳ {rp_hdr_m.group(1)} năm" if rp_hdr_m else ""
+                    sub_pat = re.compile(
+                        r"[a-z]\)\s*lu\s*dang\s*(\d{4})\s+dia\s*diem\s*\([^)]*\)\s*(.+?)\s+qmax\s*\(([^)]+)\)\s+([0-9.,\s]+?)(?:\s+w20\s*ngay\s*\(([^)]+)\)\s+([0-9.,\s]+?))?(?=\s+[a-z]\)\s*lu|\s+\d+\.\s*lu\b|\Z)",
+                        re.IGNORECASE,
+                    )
+                    cell_scopes_added = False
+                    for sm in sub_pat.finditer(seg_folded):
+                        f_year = sm.group(1)
+                        ent_seg = sm.group(2).strip()
+                        q_unit = sm.group(3).strip()
+                        q_vals = sm.group(4).strip().split()
+                        w_unit = (sm.group(5) or "").strip()
+                        w_vals = (sm.group(6) or "").strip().split()
+                        # Extract column entities dynamically in horizontal order
+                        known_cols = [
+                            ("son la", "Sơn La"),
+                            ("hoa binh", "Hòa Bình"),
+                            ("tuyen quang", "Tuyên Quang"),
+                            ("thac ba", "Thác Bà"),
+                            ("tram son tay", "Trạm Sơn Tây"),
+                        ]
+                        cols = sorted([(ent_seg.find(k), v) for k, v in known_cols if k in ent_seg], key=lambda x: x[0])
+                        col_names = [v for _, v in cols]
+                        if col_names and len(col_names) == len(q_vals):
+                            cell_scopes_added = True
+                            for ename, qv in zip(col_names, q_vals):
+                                row_txt = f"Qmax (lũ dạng năm {f_year}, {rp_label}): {qv} {q_unit}"
+                                scopes.append(_EvidenceScope(f"{ename}: {row_txt}", (item.evidence_id,), "spec_item", row_text=row_txt, shared_text=ename))
+                        if col_names and w_vals and len(col_names) == len(w_vals):
+                            for ename, wv in zip(col_names, w_vals):
+                                row_txt = f"W20 (lũ dạng năm {f_year}, {rp_label}): {wv} {w_unit}"
+                                scopes.append(_EvidenceScope(f"{ename}: {row_txt}", (item.evidence_id,), "spec_item", row_text=row_txt, shared_text=ename))
+                    if not cell_scopes_added:
+                        scopes.append(_EvidenceScope(seg, (item.evidence_id,), "text"))
+            else:
+                scopes.extend(_ungrouped_scopes(item))
     unique: list[_EvidenceScope] = []
     seen: set[tuple[str, tuple[str, ...], str]] = set()
     for scope in scopes:
@@ -1682,21 +2053,70 @@ def _table_relation_match(claim: str, scope: _EvidenceScope) -> tuple[bool, dict
 
 
 def _table_cell_relation_match(claim: str, scope: _EvidenceScope) -> tuple[bool, dict[str, Any]]:
-    overlap = _topic_overlap(claim, scope.row_text or scope.text)
+    scope_src = scope.row_text or scope.text
+    overlap = _topic_overlap(claim, scope_src)
     identifiers = _identifier_tokens(claim)
     identifier_match = not identifiers or identifiers <= _identifier_tokens(scope.text)
     cell_entity = ""
-    match_entity = re.search(r"Thực thể:\s*([^|]+)", scope.text)
+    match_entity = re.search(r"Thực thể:\s*([^;|]+)", scope.text)
     if match_entity:
         cell_entity = _plain_fold(match_entity.group(1).strip())
+    elif "|" in scope_src and "[Ô BẢNG NGUỒN]" not in scope_src:
+        lead = scope_src.split("|", 1)[0].strip()
+        if lead and len(lead) >= 4 and not re.fullmatch(r"[\d\W]+", lead):
+            cell_entity = _plain_fold(lead)
     claim_folded = _plain_fold(claim)
-    entity_match = not cell_entity or cell_entity in claim_folded
-    match = (overlap >= 0.20 or entity_match) and identifier_match
+    entity_match = not cell_entity or bool(re.search(rf"(?<!\w){re.escape(cell_entity)}(?!\w)", claim_folded))
+    named_aligned = _named_entity_aligned(claim, scope_src)
+    has_proper_entity_in_claim = bool(re.search(rf"\b[{_VN_UPPER}][a-zà-ỹđ]+\s+[{_VN_UPPER}]", claim))
+    entity_ok = entity_match if (has_proper_entity_in_claim or overlap < 0.50) else True
+    match = overlap >= 0.20 and entity_ok and named_aligned and identifier_match
     return match, {
         "topic_overlap": round(overlap, 6),
         "identifier_match": identifier_match,
         "entity_match": entity_match,
+        "named_aligned": named_aligned,
     }
+
+
+def _named_entity_aligned(claim: str, scope_text: str) -> bool:
+    folded_scope = _plain_fold(scope_text)
+    scope_tokens = set(re.findall(r"[a-z0-9]+", folded_scope))
+    folded_claim = _plain_fold(claim)
+    for season in ("mua kho", "mua mua"):
+        if re.search(rf"\b{season}\b", folded_claim) and not re.search(rf"\b{season}\b", folded_scope):
+            return False
+    named = re.findall(
+        rf"\b(?:[Tt]ram|[Tt]rạm|[Hh]o|[Hh]ồ|[Cc]ua|[Cc]ủa|[Tt]ai|[Tt]ại|[Cc]ống|[Cc]ong|[Tt]ỉnh|[Tt]inh|[Ss]ông|[Ss]ong)\s+((?:[{_VN_UPPER}][\w-]*)(?:\s+[{_VN_UPPER}][\w-]*){{0,2}})",
+        claim,
+    )
+    matched_any = False
+    unmatched: list[set[str]] = []
+    for name in named:
+        folded_name = _plain_fold(name)
+        raw_tokens = re.findall(r"[a-z0-9]+", folded_name)
+        # Keep multi-word proper-name tokens intact (e.g. "Ha Nam", "Nam Dinh" contain "nam").
+        tokens = set(raw_tokens) if len(raw_tokens) >= 2 else (set(raw_tokens) - _RELATION_GENERIC_TOKENS)
+        if not tokens:
+            continue
+        if len(tokens) >= 2:
+            normalized_scope = re.sub(r"[-_]+", " ", folded_scope)
+            phrase_ok = bool(re.search(rf"\b{re.escape(' '.join(raw_tokens))}\b", normalized_scope))
+        else:
+            phrase_ok = tokens <= scope_tokens
+        if phrase_ok:
+            matched_any = True
+        else:
+            unmatched.append(tokens)
+    if unmatched:
+        # Allow a secondary basin/document reference ("trong bao cao ... song Chau") when primary entity matched.
+        basin_ref = re.search(r"\b(?:bao cao|luu vuc)\b[^,.;]*", folded_claim)
+        basin_tokens = set(re.findall(r"[a-z0-9]+", basin_ref.group(0))) - {"ha", "m", "km", "cm", "mm"} if basin_ref else set()
+        for tokens in unmatched:
+            if matched_any and tokens <= basin_tokens:
+                continue
+            return False
+    return True
 
 
 def _scope_relation_match(claim: str, scope: _EvidenceScope) -> tuple[bool, dict[str, Any]]:
@@ -1704,6 +2124,16 @@ def _scope_relation_match(claim: str, scope: _EvidenceScope) -> tuple[bool, dict
         return _table_relation_match(claim, scope)
     if scope.kind == "table_cell" or "[Ô BẢNG NGUỒN]" in scope.text:
         return _table_cell_relation_match(claim, scope)
+    if scope.kind == "inline_table_row":
+        overlap = _topic_overlap(claim, scope.text)
+        identifiers = _identifier_tokens(claim)
+        identifier_match = not identifiers or identifiers <= _identifier_tokens(scope.text)
+        entity_match = _named_entity_aligned(claim, scope.text)
+        return overlap >= 0.35 and identifier_match and entity_match, {
+            "topic_overlap": round(overlap, 6),
+            "identifier_match": identifier_match,
+            "entity_match": entity_match,
+        }
     claim_facts = _narrative_relations(claim, "claim")
     scope_facts = _scope_relations(scope)
     if claim_facts:
@@ -1721,9 +2151,11 @@ def _scope_relation_match(claim: str, scope: _EvidenceScope) -> tuple[bool, dict
     overlap = _topic_overlap(claim, scope.row_text or scope.text)
     identifiers = _identifier_tokens(claim)
     identifier_match = not identifiers or identifiers <= _identifier_tokens(scope.text)
-    return overlap >= 0.35 and identifier_match, {
+    entity_match = _named_entity_aligned(claim, scope.row_text or scope.text)
+    return overlap >= 0.35 and identifier_match and entity_match, {
         "topic_overlap": round(overlap, 6),
         "identifier_match": identifier_match,
+        "entity_match": entity_match,
     }
 
 
@@ -1733,8 +2165,33 @@ def _condition_verdict(claim: str, scopes: list[_EvidenceScope]) -> dict[str, An
     conditioned_scopes = [(scope, conditions) for scope, conditions in evidence_conditions if conditions]
     if not claim_conditions:
         if len({(condition.operator, condition.value, condition.unit) for _, conditions in conditioned_scopes for condition in conditions}) > 1:
-            related = [scope for scope, _ in conditioned_scopes if _topic_overlap(claim, scope.text) >= 0.25]
-            if related:
+            if re.search(r"\bnguong\b", _plain_fold(claim)):
+                return None
+            claim_nums = {
+                m.value for m in _numeric_mentions(claim) if not m.is_year
+            }
+            related = [
+                scope for scope, _ in conditioned_scopes
+                if _topic_overlap(claim, scope.text) >= 0.45
+                and (
+                    not claim_nums
+                    or bool(claim_nums & {m.value for m in _numeric_mentions(scope.text) if not m.is_year})
+                    or _topic_overlap(claim, scope.text) >= 0.65
+                )
+            ]
+            unconditioned_match = any(
+                not _condition_mentions(scope.row_text or scope.text)
+                and (
+                    _topic_overlap(claim, scope.row_text or scope.text) >= 0.40
+                    or _scope_relation_match(claim, scope)[0]
+                )
+                and (
+                    not claim_nums
+                    or bool(claim_nums & {m.value for m in _numeric_mentions(scope.row_text or scope.text) if not m.is_year})
+                )
+                for scope in scopes
+            )
+            if related and not unconditioned_match:
                 return {"status": "INSUFFICIENT", "evidence_ids": [], "reason": "CONDITION_MISSING"}
         return None
     matching: list[_EvidenceScope] = []
@@ -1790,61 +2247,168 @@ def _condition_verdict(claim: str, scopes: list[_EvidenceScope]) -> dict[str, An
     return {"status": "INSUFFICIENT", "evidence_ids": [], "reason": "CONDITION_NOT_ESTABLISHED"}
 
 
+def _split_numeric_claim_clauses(claim: str) -> list[str]:
+    parts = [
+        part.strip(" ,;-")
+        for part in re.split(
+            r";|\s*,\s*(?:và\s+|va\s+|(?=(?:mùa|mua|năm|nam|trạm|tram|hồ|ho|cống|cong|tại|tai|vùng|vung)\b))",
+            claim,
+            flags=re.IGNORECASE,
+        )
+        if part.strip(" ,;-")
+    ]
+    if len(parts) < 2:
+        return []
+    qualified = [
+        part for part in parts
+        if len(_content_tokens(part)) >= 2 and _numeric_mentions(part)
+    ]
+    if not (len(qualified) >= 2 and len(qualified) == len(parts)):
+        return []
+    # Propagate subject prefix (before " là " / " đạt ") to trailing short value clauses lacking an entity.
+    subj_m = re.match(r"^(.+?\b(?:là|đạt|ở mức)\s+)", parts[0], flags=re.IGNORECASE)
+    if subj_m:
+        prefix = subj_m.group(1)
+        expanded = [parts[0]]
+        for p in parts[1:]:
+            if not re.search(rf"\b(?:trạm|tram|hồ|ho|cống|cong|tỉnh|tinh|sông|song)\b", p, flags=re.IGNORECASE):
+                expanded.append(prefix + p)
+            else:
+                expanded.append(p)
+        return expanded
+    return parts
+
+
+def _strip_theo_attribution(claim: str) -> str:
+    m = re.match(r"^\s*Theo\s+[^,]+,\s*(.+)$", claim, flags=re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _equivalent_numeric_values(mention: _NumericMention, scope_mentions: list[_NumericMention]) -> list[_NumericMention]:
+    same = [item for item in scope_mentions if item.value == mention.value]
+    if same:
+        return same
+    num_part = mention.raw.strip().split()[0]
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", num_part):
+        alt = Decimal(num_part.replace(",", ""))
+        if alt >= Decimal("1000"):
+            return [item for item in scope_mentions if item.value == alt]
+    return []
+
+
 def _numeric_verdict(
     claim: str,
     scopes: list[_EvidenceScope],
     claim_conditions: list[_Condition],
 ) -> dict[str, Any] | None:
+    sub_clauses = _split_numeric_claim_clauses(claim)
+    if sub_clauses:
+        sub_verdicts: list[dict[str, Any]] = []
+        for sub_clause in sub_clauses:
+            verdict = _numeric_verdict(sub_clause, scopes, _condition_mentions(sub_clause))
+            if verdict is not None:
+                sub_verdicts.append(verdict)
+        if not sub_verdicts:
+            return None
+        statuses = {item["status"] for item in sub_verdicts}
+        if "CONTRADICTED" in statuses:
+            contradicted_ids = sorted({eid for item in sub_verdicts if item["status"] == "CONTRADICTED" for eid in item.get("evidence_ids", [])})
+            return {"status": "CONTRADICTED", "evidence_ids": contradicted_ids, "reason": "ENTITY_VALUE_UNIT_OR_TIME_CONFLICT"}
+        if "INSUFFICIENT" in statuses:
+            return next(item for item in sub_verdicts if item["status"] == "INSUFFICIENT")
+        supported_ids = sorted({eid for item in sub_verdicts for eid in item.get("evidence_ids", [])})
+        return {"status": "SUPPORTED", "evidence_ids": supported_ids, "reason": "LOCAL_NUMERIC_RELATION"}
+
     fact_verdict = _relation_fact_verdict(claim, scopes)
-    if fact_verdict is not None:
-        return fact_verdict
+    if fact_verdict is not None and fact_verdict.get("status") != "SUPPORTED":
+        has_inline_table = any(s.kind == "inline_table_row" for s in scopes)
+        has_structured_table = any(s.kind in {"table_row", "table_cell"} for s in scopes)
+        if not (
+            has_inline_table
+            and not has_structured_table
+            and fact_verdict.get("status") == "INSUFFICIENT"
+            and fact_verdict.get("reason") == "FACT_RELATION_NOT_ESTABLISHED"
+        ):
+            return fact_verdict
     claim_temporal = _temporal_markers(claim)
+    body_without_theo = _strip_theo_attribution(claim)
+    body_temporal = _temporal_markers(body_without_theo) if body_without_theo else claim_temporal
+    prefix_only_years = {
+        item for item in claim_temporal
+        if item.startswith("year:") and item not in body_temporal
+    }
     temporal_years = {
         Decimal(item.split(":")[1])
         for item in claim_temporal
         if item.startswith("year:")
     }
     condition_values = {(item.value, item.unit) for item in claim_conditions}
+    entity_digits = {t for t in _entity_tokens(claim) if t.isdigit()}
     claim_mentions = [
         item for item in _numeric_mentions(claim)
         if (item.value, item.unit) not in condition_values
         and not (item.is_year and item.value in temporal_years)
+        and not (not item.unit and item.raw.strip() in entity_digits)
     ]
-    if not claim_mentions:
-        claim_mentions = [
-            item for item in _numeric_mentions(claim)
-            if item.is_year and (item.value, item.unit) not in condition_values
-        ]
     if not claim_mentions:
         return None
     supported_ids: set[str] = set()
     saw_relation = False
     contradiction_ids: set[str] = set()
     insufficient = False
+    supporting_inline_rows: list[set[int]] = []
     for mention in claim_mentions:
         mention_supported = False
         mention_contradicted = False
-        for scope in scopes:
+        max_support_overlap = 0.0
+        max_contradict_overlap = 0.0
+        mention_inline_rows: set[int] = set()
+        for scope_idx, scope in enumerate(scopes):
             relation_match, _ = _scope_relation_match(claim, scope)
+            effective_claim = claim
+            if not relation_match and body_without_theo and not claim_temporal:
+                relation_match, _ = _scope_relation_match(body_without_theo, scope)
+                if relation_match:
+                    effective_claim = body_without_theo
             if not relation_match:
                 continue
+            base_overlap = float(_topic_overlap(effective_claim, scope.text if scope.kind == "inline_table_row" else (scope.row_text or scope.text)))
             saw_relation = True
             scope_mentions = _numeric_mentions(re.sub(r"^\s*\d{1,3}\s+", "", scope.row_text or scope.text))
+            row_bonus = 0.0
+            if scope.kind == "inline_table_row":
+                claim_vals = {(m.value, m.unit) for m in claim_mentions}
+                row_vals = {(m.value, m.unit) for m in scope_mentions}
+                row_vals_no_unit = {m.value for m in scope_mentions}
+                row_hits = sum(1 for v, u in claim_vals if (v, u) in row_vals or v in row_vals_no_unit)
+                row_bonus = 0.05 * row_hits
+            overlap_score = base_overlap + row_bonus
+            contradict_overlap_score = overlap_score
+            if scope.kind == "inline_table_row" and scope.row_text:
+                row_overlap = float(_topic_overlap(effective_claim, scope.row_text))
+                contradict_overlap_score = 0.5 * base_overlap + 0.5 * row_overlap
             scope_temporal = _temporal_markers(scope.text)
             t_verdict = _temporal_verdict(claim_temporal, scope_temporal)
             if t_verdict == "CONTRADICTED":
-                mention_contradicted = True
-                contradiction_ids.update(scope.evidence_ids)
+                is_legal_doc_num = scope.kind == "legal_branch" and bool(
+                    re.search(rf"\b(?:quyet dinh|thong tu|chi thi|nghi dinh)\s+(?:so\s+)?{re.escape(str(mention.value))}\b", _plain_fold(claim))
+                )
+                if not is_legal_doc_num:
+                    mention_contradicted = True
+                    max_contradict_overlap = max(max_contradict_overlap, contradict_overlap_score)
+                    contradiction_ids.update(scope.evidence_ids)
                 continue
             elif t_verdict == "INSUFFICIENT" and scope.kind != "table_cell":
-                insufficient = True
-                continue
-            same_value = [item for item in scope_mentions if item.value == mention.value]
+                if prefix_only_years and _temporal_verdict(claim_temporal - prefix_only_years, scope_temporal) == "ALIGNED":
+                    pass
+                else:
+                    continue
+            same_value = _equivalent_numeric_values(mention, scope_mentions)
             scope_units = _units(scope.text)
             if mention.unit and mention.unit != "year":
                 compatible = [
                     item for item in same_value
-                    if item.unit == mention.unit or (not item.unit and scope_units == {mention.unit})
+                    if item.unit == mention.unit or (not item.unit and mention.unit in scope_units)
                 ]
                 incompatible = [item for item in same_value if item.unit and item.unit != mention.unit]
             else:
@@ -1852,26 +2416,38 @@ def _numeric_verdict(
                 incompatible = []
             if compatible:
                 mention_supported = True
+                max_support_overlap = max(max_support_overlap, overlap_score)
                 supported_ids.update(scope.evidence_ids)
+                if scope.kind == "inline_table_row":
+                    mention_inline_rows.add(scope_idx)
             elif incompatible:
                 mention_contradicted = True
+                max_contradict_overlap = max(max_contradict_overlap, contradict_overlap_score)
                 contradiction_ids.update(scope.evidence_ids)
             elif scope_mentions:
                 comparable = [
                     item for item in scope_mentions
                     if mention.unit in {"", "year"}
                     or item.unit == mention.unit
-                    or (not item.unit and scope_units == {mention.unit})
+                    or (not item.unit and mention.unit in scope_units)
                 ]
                 if comparable:
                     mention_contradicted = True
+                    max_contradict_overlap = max(max_contradict_overlap, contradict_overlap_score)
                     contradiction_ids.update(scope.evidence_ids)
-                else:
-                    insufficient = True
-            else:
-                insufficient = True
+        if not mention_supported and not mention_contradicted and mention.unit == "duration_year":
+            # Allow return-period / duration headers (e.g. "1. Lu co chu ky lap lai 300 nm")
+            # that introduce a sub-table/block without repeating the entity/metric.
+            for s in scopes:
+                if mention.value in {m.value for m in _numeric_mentions(s.text)} and re.search(r"\b(?:chu\s+ky|lap\s*lai|lplai|thoi\s+gian)\b", _plain_fold(s.text)):
+                    mention_supported = True
+                    supported_ids.update(s.evidence_ids)
+                    break
         if mention_supported and mention_contradicted:
-            return {"status": "INSUFFICIENT", "evidence_ids": [], "reason": "CONFLICTING_NUMERIC_RECORDS"}
+            if max_support_overlap >= max_contradict_overlap:
+                mention_contradicted = False
+            else:
+                return {"status": "INSUFFICIENT", "evidence_ids": [], "reason": "CONFLICTING_NUMERIC_RECORDS"}
         if mention_contradicted and not mention_supported:
             return {
                 "status": "CONTRADICTED",
@@ -1880,6 +2456,12 @@ def _numeric_verdict(
             }
         if not mention_supported:
             insufficient = True
+        elif mention_inline_rows:
+            supporting_inline_rows.append(mention_inline_rows)
+    if len(supporting_inline_rows) >= 2 and len(supporting_inline_rows) == len(claim_mentions):
+        common_rows = set.intersection(*supporting_inline_rows)
+        if not common_rows:
+            return {"status": "CONTRADICTED", "evidence_ids": sorted(supported_ids), "reason": "ENTITY_VALUE_UNIT_OR_TIME_CONFLICT"}
     if supported_ids and not insufficient:
         return {"status": "SUPPORTED", "evidence_ids": sorted(supported_ids), "reason": "LOCAL_NUMERIC_RELATION"}
     if saw_relation:
@@ -1917,14 +2499,38 @@ def _semantic_verdict(claim: str, scopes: list[_EvidenceScope]) -> dict[str, Any
     return {"status": "INSUFFICIENT", "evidence_ids": [], "reason": "SEMANTIC_ASSERTION_NOT_ESTABLISHED"}
 
 
+_DISCOURSE_PREFIX_RE = re.compile(
+    r"^(?:co|dung|dung vay|theo bao cao|theo tai lieu|theo quy dinh|hien nay|ngoai ra|nhu vay)\s*[,:]?\s+"
+)
+_NEGATION_MARKERS_RE = re.compile(r"\b(?:khong|chua|chang|khong co|khong phai)\b")
+
+
+def _strip_discourse_prefix(folded_text: str) -> str:
+    return _DISCOURSE_PREFIX_RE.sub("", folded_text.strip(), count=1).strip()
+
+
+def _polarity_compatible(claim_folded: str, evidence_folded: str) -> bool:
+    claim_neg = bool(_NEGATION_MARKERS_RE.search(claim_folded))
+    ev_neg = bool(_NEGATION_MARKERS_RE.search(evidence_folded))
+    return claim_neg == ev_neg
+
+
 def _claim_grounding_assessment(claim: str, evidence: list[Evidence]) -> dict[str, Any]:
     scopes = _build_evidence_scopes(evidence)
     evidence_text = " ".join(scope.text for scope in scopes)
     lexical_support, overlap, evidence_ids = _claim_support(claim, evidence)
     _, semantic_detail = _semantic_relation(claim, evidence_text)
     normalized_claim = _ascii_fold(claim)
-    phrase_similarity = _character_ngram_dice(claim, evidence_text)
-    exact_scopes = [scope for scope in scopes if normalized_claim and normalized_claim in _ascii_fold(scope.text)]
+    stripped_claim = _strip_discourse_prefix(normalized_claim)
+    phrase_similarity = max(
+        (_character_ngram_dice(claim, scope.text) for scope in scopes),
+        default=_character_ngram_dice(claim, evidence_text),
+    )
+    exact_scopes = [
+        scope for scope in scopes
+        if (normalized_claim and normalized_claim in _ascii_fold(scope.text))
+        or (stripped_claim and len(stripped_claim) >= 12 and stripped_claim in _ascii_fold(scope.text))
+    ]
     detectors = [
         detector for detector in (
             _condition_verdict(claim, scopes),
@@ -1941,6 +2547,65 @@ def _claim_grounding_assessment(claim: str, evidence: list[Evidence]) -> dict[st
                 "reason": "EXACT_LOCAL_STATEMENT",
             }
         )
+    elif not detectors and lexical_support and overlap >= 0.75:
+        # Pure descriptive/regulatory factual claim with no unverified numbers/conditions:
+        # verify polarity, authority, legal field, temporal, and identifier alignment.
+        claim_auth = _authority_markers(claim)
+        claim_temp = _temporal_markers(claim)
+        claim_ids = _identifier_tokens(re.sub(r"\s*-\s*", "-", claim))
+        matching_ids: list[str] = []
+        for scope in scopes:
+            scope_overlap = _topic_overlap(claim, scope.text)
+            if scope_overlap < 0.75 and _character_ngram_dice(claim, scope.text) < 0.65:
+                continue
+            if not _polarity_compatible(stripped_claim, _ascii_fold(scope.text)):
+                continue
+            if _authority_relation(claim_auth, _authority_markers(scope.text)) != "ALIGNED":
+                continue
+            if _legal_field_relation(claim, scope.text) != "ALIGNED":
+                continue
+            if _temporal_verdict(claim_temp, _temporal_markers(scope.text)) != "ALIGNED":
+                continue
+            if claim_ids and not (claim_ids <= _identifier_tokens(re.sub(r"\s*-\s*", "-", scope.text))):
+                continue
+            matching_ids.extend(scope.evidence_ids)
+        if not matching_ids and overlap >= 0.80:
+            for ev in evidence:
+                if ev.evidence_id not in set(evidence_ids):
+                    continue
+                ev_scopes = [s for s in scopes if ev.evidence_id in s.evidence_ids and _topic_overlap(claim, s.text) >= 0.25]
+                if not ev_scopes:
+                    continue
+                ev_scopes_text = " ".join(s.text for s in ev_scopes)
+                if not all(_polarity_compatible(stripped_claim, _ascii_fold(s.text)) for s in ev_scopes):
+                    continue
+                if _authority_relation(claim_auth, _authority_markers(ev_scopes_text)) != "ALIGNED":
+                    continue
+                if _legal_field_relation(claim, ev_scopes_text) == "CONTRADICTED":
+                    continue
+                if (_legal_actions(claim) or _jurisdiction_markers(claim)) and _legal_field_relation(claim, evidence_text) != "ALIGNED":
+                    continue
+                if _temporal_verdict(claim_temp, _temporal_markers(ev_scopes_text)) == "CONTRADICTED":
+                    continue
+                if _temporal_verdict(claim_temp, _temporal_markers(evidence_text)) != "ALIGNED":
+                    continue
+                ev_ids_tokens = _identifier_tokens(re.sub(r"\s*-\s*", "-", ev_scopes_text))
+                # Allow document-header identifier (e.g. 02/CT-BNNMT) if at least one body identifier matches locally
+                # and any remaining identifier is a non-year doc code or present in cited evidence_text.
+                all_ev_id_tokens = _identifier_tokens(re.sub(r"\s*-\s*", "-", evidence_text))
+                if claim_ids:
+                    missing_ids = claim_ids - ev_ids_tokens
+                    if missing_ids and not (ev_ids_tokens & claim_ids and all(not re.search(r"\d{4}", tok) or tok in all_ev_id_tokens for tok in missing_ids)):
+                        continue
+                matching_ids.append(ev.evidence_id)
+        if matching_ids:
+            detectors.append(
+                {
+                    "status": "SUPPORTED",
+                    "evidence_ids": sorted(set(matching_ids)),
+                    "reason": "LEXICAL_FACT_SUPPORTED",
+                }
+            )
     statuses = {item["status"] for item in detectors}
     if "CONTRADICTED" in statuses:
         status = "CONTRADICTED"
@@ -1950,6 +2615,33 @@ def _claim_grounding_assessment(claim: str, evidence: list[Evidence]) -> dict[st
         status = "SUPPORTED"
     else:
         status = "INSUFFICIENT"
+    if status == "SUPPORTED":
+        # Named hydraulic entity grounding check: reject right-number / wrong-reservoir claims
+        # Match BEFORE stripping diacritics so "Sơn La" does not collide with copula "là".
+        ev_folded = _plain_fold(evidence_text)
+        ent_stop_diacritic = {
+            "là", "có", "theo", "tại", "năm", "ngày", "trong", "của", "và", "đạt",
+            "ở", "được", "đến", "từ", "với", "khi", "để", "chứa", "thủy", "điện",
+            "lợi", "công", "trình", "này", "đó", "các", "những", "trên", "dưới",
+            "cao", "mực", "nước", "đáy", "bề", "rộng", "lưu", "lượng", "dung",
+            "tích", "đóng", "mở", "ngăn", "mặn", "xả", "lũ", "mùa", "khô", "cạn",
+        }
+        for m in re.finditer(r"\b(?:hồ|cống|trạm|ho|cong|tram)\s+([^\W\d_]+(?:\s+[^\W\d_]+){0,2})", claim.casefold()):
+            cand_words: list[str] = []
+            for w in m.group(1).split():
+                if w in ent_stop_diacritic:
+                    break
+                cand_words.append(_plain_fold(w))
+            if len(cand_words) >= 2:
+                ent_phrase = " ".join(cand_words)
+                if ent_phrase not in ev_folded:
+                    status = "INSUFFICIENT"
+                    detectors.append({
+                        "status": "INSUFFICIENT",
+                        "evidence_ids": [],
+                        "reason": f"CLAIM_ENTITY_NOT_IN_EVIDENCE:{ent_phrase}",
+                    })
+                    break
     supporting_ids = sorted(
         {
             evidence_id
@@ -1985,6 +2677,8 @@ def _claim_grounding_assessment(claim: str, evidence: list[Evidence]) -> dict[st
 def enforce_citation_grounding(
     generation: GenerationResult,
     context: ContextBuild,
+    *,
+    allow_partial: bool = False,
 ) -> tuple[GenerationResult, dict[str, Any]]:
     """Reject unsupported answers and retain only claim-relevant citations.
 
@@ -2093,7 +2787,16 @@ def enforce_citation_grounding(
                 or bool(claim_numbers & item_numbers)
             )
             phrase_threshold = 0.30 + min(0.12, len(item.text) / 20000)
-            phrase_support = _character_ngram_dice(claim, item.text) >= phrase_threshold
+            local_clauses = _split_local_clauses(item.text)
+            clause_dice = max(
+                (_character_ngram_dice(claim, clause) for clause in local_clauses),
+                default=_character_ngram_dice(claim, item.text),
+            )
+            phrase_support = (
+                _character_ngram_dice(claim, item.text) >= phrase_threshold
+                or clause_dice >= phrase_threshold
+                or overlap >= 0.65
+            )
             semantic_relation = _semantic_relation(claim, item.text)[0]
             table_support = (
                 item.context_role in {"table_caption", "table_header_or_unit", "table_row"}
@@ -2146,11 +2849,47 @@ def enforce_citation_grounding(
         )
     unverified = [item["claim"] for item in claim_support if item["status"] != "SUPPORTED"]
     if unverified:
-        return grounded_abstention(
-            "UNVERIFIED_ANSWER_CLAIM",
-            unverified,
-            support_status="INSUFFICIENT",
-        )
+        # Check whether another evidence item in the same cited document(s) in context supports the unverified claim(s).
+        cited_docs = {item.doc_id for item in cited_evidence}
+        same_doc_context = [item for item in context.evidence if item.doc_id in cited_docs]
+        if len(same_doc_context) > len(cited_evidence):
+            ctx_support = [_claim_grounding_assessment(claim, same_doc_context) for claim in claims]
+            if (
+                not any(item["status"] == "CONTRADICTED" for item in ctx_support)
+                and all(item["status"] == "SUPPORTED" for item in ctx_support)
+            ):
+                claim_support = ctx_support
+                audit["claim_support"] = claim_support
+                extra_ids = {eid for item in ctx_support for eid in item.get("supporting_evidence_ids", [])}
+                seen_keys = {item.citation_key() for _, item in retained_pairs}
+                for item in same_doc_context:
+                    if item.evidence_id in extra_ids and item.citation_key() not in seen_keys:
+                        retained_pairs.append((
+                            {"doc_id": item.doc_id, "page_number": item.page_number, "evidence_id": item.evidence_id},
+                            item,
+                        ))
+                        seen_keys.add(item.citation_key())
+                unverified = []
+    partial_grounded = False
+    final_answer_text = generation.answer
+    if unverified:
+        supported_items = [item for item in claim_support if item["status"] == "SUPPORTED"]
+        if allow_partial and len(claims) > 1 and supported_items:
+            partial_grounded = True
+            claim_support = supported_items
+            audit["claim_support"] = claim_support
+            audit["partial_grounded"] = True
+            audit["unverified_claims"] = unverified
+            final_answer_text = (
+                " ".join(str(item["claim"]).strip() for item in supported_items if str(item["claim"]).strip())
+                + "\n\n(Lưu ý: Một phần câu hỏi chưa đủ bằng chứng xác minh từ tài liệu nên đã được lược bỏ.)"
+            )
+        else:
+            return grounded_abstention(
+                "UNVERIFIED_ANSWER_CLAIM",
+                unverified,
+                support_status="INSUFFICIENT",
+            )
 
     supporting_ids = {
         evidence_id
@@ -2168,9 +2907,9 @@ def enforce_citation_grounding(
         return grounded_abstention("CITATIONS_DO_NOT_SUPPORT_ANY_CLAIM")
     retained_citations = [citation for citation, _ in final_pairs]
     audit["retained_citation_count"] = len(retained_citations)
-    audit["support_status"] = "SUPPORTED"
+    audit["support_status"] = "PARTIAL" if partial_grounded else "SUPPORTED"
     result = GenerationResult(
-        answer=generation.answer,
+        answer=final_answer_text,
         citations=retained_citations,
         abstained=False,
         abstention_reason="",

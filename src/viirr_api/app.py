@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -25,6 +26,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from .database import Base, create_database_engine, create_session_factory
 from .models import Document, Milestone, ProjectStage, SearchAnalytics
 from .repository import PhaseERepository, repair_text
+from .permissions import CorpusPermissionPolicy
 from .r6_service import R6Unavailable, RAGInferenceService
 from .schemas import (
     DocumentListResponse,
@@ -45,6 +47,17 @@ from .settings import Settings
 
 LOGGER = logging.getLogger("viirr_api")
 PUBLIC_REDISTRIBUTION_STATUSES = {"PUBLIC", "OPEN", "PERMITTED", "REDISTRIBUTABLE"}
+
+
+def _load_public_pdf_allowlist(root: Path) -> set[str]:
+    allowlist: set[str] = set()
+    allow_file = root / "data" / "public_pdf_allowlist.txt"
+    if allow_file.is_file():
+        for line in allow_file.read_text(encoding="utf-8").splitlines():
+            clean = line.split("#", 1)[0].strip()
+            if clean:
+                allowlist.add(clean)
+    return allowlist
 
 
 class RateLimiter:
@@ -178,24 +191,31 @@ def create_app(
 
     application = FastAPI(
         title="VietIrr Evidence API",
-        description="Evidence-first retrieval and verified research reporting. No answer generation.",
+        description="Evidence-first retrieval and verified research reporting.",
         version="1.0.0",
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
-        openapi_url="/api/openapi.json",
+        docs_url=None if active_settings.public_mode else "/api/docs",
+        redoc_url=None if active_settings.public_mode else "/api/redoc",
+        openapi_url=None if active_settings.public_mode else "/api/openapi.json",
         lifespan=lifespan,
     )
+    qa_admission_sem = asyncio.Semaphore(4)
+    public_pdf_allowlist = _load_public_pdf_allowlist(active_settings.root)
+    permission_policy = CorpusPermissionPolicy(active_settings.root)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(active_settings.allowed_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Accept", "X-Session-Token", "Authorization"],
         max_age=600,
     )
 
     @application.middleware("http")
     async def security_boundary(request: Request, call_next):
+        path_lower = request.url.path.lower()
+        # Block direct access to sensitive paths/files
+        if any(seg in path_lower for seg in ("/.env", "/.git", "/data/", "/src/", "/tools/", ".sqlite", ".db")):
+            return JSONResponse({"detail": "Not found."}, status_code=status.HTTP_404_NOT_FOUND)
         content_length = request.headers.get("content-length")
         if content_length:
             try:
@@ -204,20 +224,38 @@ def create_app(
                 return JSONResponse({"detail": "Content-Length không hợp lệ."}, status_code=status.HTTP_400_BAD_REQUEST)
             if request_size > active_settings.max_request_bytes:
                 return JSONResponse({"detail": "Request body vượt quá giới hạn cho phép."}, status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-        client = request.client.host if request.client else "unknown"
+        fwd_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        client = request.headers.get("CF-Connecting-IP") or fwd_for or (request.client.host if request.client else "unknown")
         limiter: RateLimiter = getattr(request.app.state, "rate_limiter", RateLimiter(active_settings.rate_limit_per_minute))
         if (request.url.path.endswith("/search") or request.url.path.endswith("/qa")) and not limiter.allow(client):
             return JSONResponse({"detail": "Quá nhiều truy vấn. Vui lòng thử lại sau."}, status_code=status.HTTP_429_TOO_MANY_REQUESTS)
         started = time.perf_counter()
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        if request.url.path in {"/api/docs", "/api/redoc"}:
+        if path_lower.endswith("/pdf"):
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'self'"
+        elif path_lower in {"/api/docs", "/api/redoc"}:
+            response.headers["X-Frame-Options"] = "DENY"
             response.headers["Content-Security-Policy"] = "default-src 'none'; script-src https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://cdn.jsdelivr.net; img-src data: https://fastapi.tiangolo.com; frame-ancestors 'none'"
-        else:
+        elif path_lower.startswith("/api/"):
+            response.headers["X-Frame-Options"] = "DENY"
             response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        else:
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline' blob:; "
+                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                "font-src 'self' data: https://fonts.gstatic.com; "
+                "img-src 'self' data: blob:; "
+                "connect-src 'self'; "
+                "frame-src 'self' blob:; "
+                "worker-src 'self' blob:; "
+                "frame-ancestors 'self'"
+            )
         response.headers["X-Response-Time-Ms"] = f"{(time.perf_counter() - started) * 1000:.2f}"
         return response
 
@@ -247,7 +285,7 @@ def create_app(
     def health(request: Request, response: Response, repo: PhaseERepository = Depends(get_repository)) -> dict[str, Any]:
         payload = repo.status()
         r6_service = getattr(request.app.state, "r6_service", None)
-        r6_status = r6_service.capability_status() if r6_service is not None else {"enabled": False}
+        r6_status = r6_service.capability_status() if r6_service is not None else {"enabled": False, "readiness_status": "NOT_READY"}
         database_status = "ready"
         try:
             with request.app.state.engine.connect() as connection:
@@ -255,14 +293,16 @@ def create_app(
         except SQLAlchemyError:
             database_status = "unavailable"
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        readiness_status = r6_status.get("readiness_status", "DEGRADED") if database_status == "ready" else "NOT_READY"
         return {
             **payload,
-            "status": "ready" if database_status == "ready" else "degraded",
+            "status": "ready" if database_status == "ready" and readiness_status == "READY" else "degraded",
+            "readiness_status": readiness_status,
             "api_version": "v1",
             "database": database_status,
             "public_mode": request.app.state.settings.public_mode,
             "mode": "R6_QA" if r6_service is not None else payload["mode"],
-            "answer_generation": r6_service is not None,
+            "answer_generation": r6_service is not None and readiness_status == "READY",
             "retrieval_method": "R6_HYBRID_BGE_M3_RERANKER" if r6_service is not None else payload["retrieval_method"],
             "corpus_version": r6_status.get("corpus_version", payload["corpus_version"]),
             "r6": r6_status,
@@ -392,10 +432,10 @@ def create_app(
             v4_record = r6_service._load_manifest().get(doc_id) if r6_service is not None else None
             if v4_record is None:
                 raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu.")
-            if settings_value.public_mode and not r6_service.is_public_allowed(doc_id):
+            if settings_value.public_mode and not permission_policy.can_public_excerpt(doc_id):
                 raise HTTPException(status_code=403, detail="V4 document is not approved for public redistribution.")
             pdf_path = r6_service.resolve_pdf(doc_id)
-            pdf_available = pdf_path is not None and (not settings_value.public_mode or r6_service.is_public_allowed(doc_id))
+            pdf_available = pdf_path is not None and (not settings_value.public_mode or permission_policy.can_public_pdf(doc_id))
             payload = {
                 "doc_id": doc_id,
                 "title": repair_text(v4_record.get("source_title") or doc_id),
@@ -415,6 +455,8 @@ def create_app(
                 "regions": [],
             }
             return _public_document_view(payload, settings_value)
+        if settings_value.public_mode and doc_id.startswith("V4_") and record.redistribution_status.upper() not in PUBLIC_REDISTRIBUTION_STATUSES:
+            raise HTTPException(status_code=403, detail="V4 document is not approved for public redistribution.")
         payload = repo.get_document(doc_id) or _document_from_model(record)
         return _public_document_view(payload, settings_value)
 
@@ -432,13 +474,13 @@ def create_app(
             v4_record = r6_service._load_manifest().get(doc_id) if r6_service is not None else None
             if v4_record is None:
                 raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu.")
-            if settings_value.public_mode and not r6_service.is_public_allowed(doc_id):
+            if settings_value.public_mode and not permission_policy.can_public_pdf(doc_id):
                 raise HTTPException(status_code=403, detail="V4 document is not approved for public redistribution.")
             path = r6_service.resolve_pdf(doc_id)
             if path is None:
                 raise HTTPException(status_code=404, detail="PDF không khả dụng trong workspace.")
             return FileResponse(path, media_type="application/pdf", filename=Path(path).name)
-        if settings_value.public_mode and record.redistribution_status.upper() not in PUBLIC_REDISTRIBUTION_STATUSES:
+        if settings_value.public_mode and not permission_policy.can_public_pdf(doc_id) and doc_id not in public_pdf_allowlist and record.redistribution_status.upper() not in PUBLIC_REDISTRIBUTION_STATUSES:
             raise HTTPException(status_code=403, detail="PDF không được phép tái phân phối công khai; hãy dùng liên kết nguồn chính thức.")
         path = repo.pdf_path(doc_id)
         if path is None:
@@ -447,14 +489,112 @@ def create_app(
             raise HTTPException(status_code=404, detail="PDF không khả dụng trong workspace.")
         return FileResponse(path, media_type="application/pdf", filename=Path(path).name)
 
+    def _extract_session_token(
+        request: Request,
+        body_token: str | None = None,
+        *,
+        allow_body: bool = False,
+    ) -> str | None:
+        if "session_token" in request.query_params:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session token is not accepted in URL query parameters; use X-Session-Token header.",
+            )
+        x_token = request.headers.get("X-Session-Token")
+        if x_token is not None:
+            return x_token.strip() or None
+        auth_header = request.headers.get("Authorization")
+        if auth_header is not None and auth_header.lower().startswith("bearer "):
+            return auth_header[7:].strip() or None
+        if allow_body and isinstance(body_token, str):
+            return body_token.strip() or None
+        return None
+
+    @application.post("/api/v1/conversations", tags=["qa"])
+    def create_conversation(
+        r6_service: RAGInferenceService = Depends(get_r6_service),
+    ) -> dict[str, Any]:
+        cid, tok = r6_service.conversation_store.create_conversation()
+        return {"conversation_id": cid, "session_token": tok}
+
+    @application.get("/api/v1/conversations/{conversation_id}", tags=["qa"])
+    def get_conversation(
+        conversation_id: str,
+        request: Request,
+        settings_value: Settings = Depends(get_settings),
+        r6_service: RAGInferenceService = Depends(get_r6_service),
+    ) -> dict[str, Any]:
+        token = _extract_session_token(request)
+        if not token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing session token.")
+        try:
+            state = r6_service.conversation_store.get_state(conversation_id, session_token=token)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found.") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token for conversation.") from exc
+        turns = state.turns
+        if settings_value.public_mode:
+            for turn in turns:
+                for cit in turn.get("citations") or []:
+                    doc_id = str(cit.get("document_id") or "")
+                    if doc_id and not r6_service.is_public_allowed(doc_id):
+                        cit["viewer_url"] = None
+                        cit["provenance_status"] = "PDF_UNAVAILABLE"
+                for doc in turn.get("document_results") or []:
+                    doc_id = str(doc.get("doc_id") or "")
+                    if doc_id and not r6_service.is_public_allowed(doc_id):
+                        doc["viewer_url"] = None
+                        doc["public_pdf_accessible"] = False
+        return {
+            "conversation_id": state.conversation_id,
+            "active_doc_id": state.active_doc_id,
+            "active_doc_title": state.active_doc_title,
+            "active_entity": state.active_entity,
+            "active_topic": state.active_topic,
+            "turns": turns,
+        }
+
+    @application.delete("/api/v1/conversations/{conversation_id}", tags=["qa"])
+    def clear_conversation(
+        conversation_id: str,
+        request: Request,
+        r6_service: RAGInferenceService = Depends(get_r6_service),
+    ) -> dict[str, Any]:
+        token = _extract_session_token(request)
+        if not token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing session token.")
+        try:
+            r6_service.conversation_store.clear_conversation(conversation_id, session_token=token)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found.") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token for conversation.") from exc
+        return {"conversation_id": conversation_id, "cleared": True}
+
     @application.post("/api/v1/qa", response_model=QAResponse, tags=["qa"])
     async def ask_question(
         payload: QARequest,
+        request: Request,
         settings_value: Settings = Depends(get_settings),
         r6_service: RAGInferenceService = Depends(get_r6_service),
     ) -> dict[str, Any]:
         if payload.pipeline != "r6":
             raise HTTPException(status_code=422, detail="Only the frozen R6 policy is available.")
+        session_token = _extract_session_token(
+            request,
+            body_token=payload.session_token,
+            allow_body=True,
+        )
+        if payload.conversation_id is not None and not session_token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing session token for conversation.")
+        try:
+            await asyncio.wait_for(qa_admission_sem.acquire(), timeout=1.5)
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Hệ thống AI đang bận xử lý các truy vấn khác (hàng đợi đầy). Vui lòng thử lại sau ít giây.",
+            ) from exc
         try:
             result = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -462,18 +602,31 @@ def create_app(
                     verification_mode=payload.verification_mode,
                     correction_mode=payload.correction_mode,
                     public_mode=settings_value.public_mode,
+                    conversation_id=payload.conversation_id,
+                    session_token=session_token,
                 ),
                 timeout=max(settings_value.search_timeout_seconds, 300.0),
             )
             if settings_value.public_mode:
                 result["trace"] = {"diagnostic_status": "REDACTED_IN_PUBLIC_MODE"}
             return result
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Invalid session token for conversation.") from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found.") from exc
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except R6Unavailable as exc:
-            raise HTTPException(status_code=503, detail=f"R6/Qwen runtime unavailable: {exc}") from exc
+            code = getattr(exc, "reason_code", "MODEL_NOT_READY")
+            detail = f"[{code}] R6/Qwen runtime unavailable." if settings_value.public_mode else f"[{code}] R6/Qwen runtime unavailable: {exc}"
+            raise HTTPException(status_code=503, detail=detail) from exc
         except TimeoutError as exc:
-            raise HTTPException(status_code=504, detail="R6/Qwen inference exceeded the configured timeout.") from exc
+            raise HTTPException(status_code=504, detail="[TIMEOUT] R6/Qwen inference exceeded the configured timeout.") from exc
+        except Exception as exc:
+            detail = "[INTERNAL_ERROR] Internal QA processing error." if settings_value.public_mode else f"[INTERNAL_ERROR] {type(exc).__name__}: {exc}"
+            raise HTTPException(status_code=500, detail=detail) from exc
+        finally:
+            qa_admission_sem.release()
 
     @application.post("/api/v1/search", response_model=SearchResponse, tags=["search"])
     async def search(
@@ -519,6 +672,25 @@ def create_app(
     application.add_api_route("/api/documents/{doc_id}/pdf", document_pdf, methods=["GET"], include_in_schema=False)
     application.add_api_route("/api/search", search, methods=["POST"], include_in_schema=False)
     application.add_api_route("/api/qa", ask_question, methods=["POST"], include_in_schema=False)
+
+    # Same-origin production frontend serving (frontend/dist)
+    frontend_dist = (active_settings.root / "frontend" / "dist").resolve()
+    assets_dir = frontend_dist / "assets"
+    if assets_dir.is_dir():
+        application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend_assets")
+
+    if frontend_dist.is_dir():
+        @application.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> Response:
+            if full_path.startswith("api/") or full_path == "api":
+                raise HTTPException(status_code=404, detail="API route not found.")
+            candidate = (frontend_dist / full_path).resolve()
+            if full_path and frontend_dist in candidate.parents and candidate.is_file():
+                return FileResponse(candidate)
+            index_file = frontend_dist / "index.html"
+            if index_file.is_file():
+                return FileResponse(index_file, media_type="text/html")
+            raise HTTPException(status_code=404, detail="Frontend build not found.")
 
     return application
 

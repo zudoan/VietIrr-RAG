@@ -11,6 +11,7 @@ StageStatus = Literal["completed", "in_progress", "blocked", "planned"]
 
 class HealthResponse(BaseModel):
     status: Literal["ready", "degraded"]
+    readiness_status: Literal["READY", "NOT_READY", "DEGRADED", "INITIALIZATION_FAILED"] | None = None
     service: str
     api_version: str
     mode: str
@@ -19,6 +20,7 @@ class HealthResponse(BaseModel):
     corpus_version: str
     index_cache: str
     evidence_units: int
+    documents: int | None = None
     database: Literal["ready", "unavailable"]
     public_mode: bool
     uptime_seconds: float
@@ -31,8 +33,8 @@ class StatsResponse(BaseModel):
     human_validated: bool
     documents: int
     pages: int
-    regions: int
-    tables: int
+    regions: int | None = None
+    tables: int | None = None
     evidence_units: int
     qa_total: int
     qa_core: int
@@ -158,6 +160,8 @@ class QARequest(BaseModel):
     pipeline: Literal["r6"] = "r6"
     verification_mode: Literal["off", "ontology", "shadow"] = "off"
     correction_mode: Literal["off", "targeted"] = "off"
+    conversation_id: str | None = None
+    session_token: str | None = None
 
 
 class CitationResponse(BaseModel):
@@ -174,9 +178,43 @@ class CitationResponse(BaseModel):
     unit_type: str
 
 
+class DocumentSearchResult(BaseModel):
+    doc_id: str
+    title: str
+    year: int | None = None
+    category: str = ""
+    document_family: str = ""
+    page_count: int = 0
+    match_reason: str = ""
+    viewer_url: str | None = None
+    public_pdf_accessible: bool = True
+
+
 class QAResponse(BaseModel):
     request_id: str
+    trace_id: str | None = None
+    conversation_id: str | None = None
+    message_id: str | None = None
+    session_token: str | None = None
+    context_used: bool = False
+    resolved_query: str | None = None
+    clarification_question: str | None = None
+    response_type: Literal[
+        "ANSWER",
+        "PARTIAL_GROUNDED_ANSWER",
+        "RELATED_EVIDENCE",
+        "DOCUMENT_RESULTS",
+        "CLARIFICATION_NEEDED",
+        "NO_RELEVANT_EVIDENCE",
+        "OUT_OF_SCOPE",
+        "ABSTAINED",
+        "ERROR",
+        "SYSTEM_ERROR",
+        "SYSTEM_BUSY",
+    ] = "ANSWER"
     answer: str
+    clarification_prompt: str | None = None
+    document_results: list[DocumentSearchResult] = Field(default_factory=list)
     pipeline: Literal["r6"]
     generation_model: str
     corpus_version: str
@@ -189,6 +227,7 @@ class QAResponse(BaseModel):
 
     # Canonical status & abstention contract
     abstained: bool = False
+    reason_code: str = "OK"
     abstention_type: Literal[
         "NONE",
         "MODEL_ABSTAINED",

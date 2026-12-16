@@ -64,10 +64,10 @@ def seed_verified_artifacts(session: Session, repository: PhaseERepository) -> d
         })
         counts["documents"] += 1
 
-    v3_stats = repository.stats()
+    v4_stats = repository.stats()
     v4_corpus = snapshot.get("canonical_corpus", {})
     corpus_rows = [
-        ("V3.2_FINAL_SEMANTIC", "FROZEN", v3_stats["documents"], v3_stats["evidence_units"], "reports/v3_2_final_semantic/dataset_stats.json"),
+        ("V4_R6_FROZEN", "FROZEN", v4_stats["documents"], v4_stats["evidence_units"], "data/v4_corpus/metadata/v4_corpus_manifest.jsonl"),
         ("V4.4_CORPUS", "VERIFIED_CORPUS_ONLY", int(v4_corpus.get("pdf_sha256_match", 0)), None, str(v4_corpus.get("manifest_path", "research/vietirr_v4_1/V4_CORPUS_MANIFEST.jsonl"))),
     ]
     for version, status, document_count, evidence_count, source_path in corpus_rows:

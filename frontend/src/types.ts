@@ -2,6 +2,7 @@ export type StageStatus = 'completed' | 'in_progress' | 'blocked' | 'planned'
 
 export interface ServiceStatus {
   status: 'ready' | 'degraded'
+  readiness_status?: 'READY' | 'NOT_READY' | 'DEGRADED' | 'INITIALIZATION_FAILED'
   service: string
   api_version: string
   mode: string
@@ -10,9 +11,11 @@ export interface ServiceStatus {
   corpus_version: string
   index_cache: string
   evidence_units: number
+  documents?: number
   database: 'ready' | 'unavailable'
   public_mode: boolean
   uptime_seconds: number
+  r6?: Record<string, unknown>
 }
 
 export interface CorpusStats {
@@ -82,21 +85,72 @@ export interface SearchResponse {
 
 export interface QACitation {
   document_id: string
-  page_id: string
+  page_id?: string
   page_number: number
   evidence_id: string
-  source_version: string
-  snippet: string
+  source_version?: string
+  snippet?: string | null
   provenance_status: 'VALID' | 'PDF_UNAVAILABLE'
-  viewer_url?: string
+  viewer_url?: string | null
   title: string
   source_agency: string
   unit_type: string
 }
 
+export type QAResponseType =
+  | 'ANSWER'
+  | 'PARTIAL_GROUNDED_ANSWER'
+  | 'RELATED_EVIDENCE'
+  | 'DOCUMENT_RESULTS'
+  | 'CLARIFICATION_NEEDED'
+  | 'NO_RELEVANT_EVIDENCE'
+  | 'OUT_OF_SCOPE'
+  | 'ABSTAINED'
+  | 'ERROR'
+  | 'SYSTEM_ERROR'
+  | 'SYSTEM_BUSY'
+
+export interface HydratedConversationTurnRecord {
+  message_id: string
+  role: 'user' | 'assistant' | string
+  content: string
+  resolved_query?: string | null
+  response_type?: QAResponseType | string | null
+  abstained?: boolean
+  abstention_type?: QAResponse['abstention_type']
+  clarification_prompt?: string | null
+  doc_ids: string[]
+  citations?: QACitation[]
+  retrieved_references?: QACitation[]
+  document_results?: DocumentSearchResult[]
+  created_at: string
+}
+
+export interface DocumentSearchResult {
+  doc_id: string
+  title: string
+  year?: number | null
+  category?: string
+  document_family?: string
+  page_count?: number
+  match_reason?: string
+  viewer_url?: string | null
+  public_pdf_accessible?: boolean
+}
+
 export interface QAResponse {
   request_id: string
+  trace_id?: string
+  conversation_id?: string | null
+  message_id?: string | null
+  session_token?: string | null
+  context_used?: boolean
+  resolved_query?: string | null
+  clarification_question?: string | null
+  response_type?: QAResponseType
   answer: string
+  clarification_prompt?: string | null
+  document_results?: DocumentSearchResult[]
   pipeline: 'r6'
   generation_model: string
   corpus_version: string
@@ -107,6 +161,7 @@ export interface QAResponse {
   timing_ms: Record<string, number | null>
   trace: Record<string, unknown>
   abstained?: boolean
+  reason_code?: string
   abstention_type?: 'NONE' | 'MODEL_ABSTAINED' | 'GUARD_REJECTED' | 'NO_PERMITTED_EVIDENCE' | 'NO_EVIDENCE'
   guard_verdict?: 'PASS' | 'ABSTAIN' | 'NOT_RUN'
   guard_reason?: string

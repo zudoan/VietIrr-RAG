@@ -11,6 +11,12 @@ from dataclasses import asdict, dataclass
 from typing import Any, Iterable
 
 from viirr_retrieval.ontology_query_guide import OntologyQueryGuide, QueryIntent, normalize_vietnamese
+from viirr_retrieval.structured_evidence import (
+    _attribute_matches,
+    _requested_attributes_from_query,
+    expand_inherited_headers,
+    extract_unit_from_header,
+)
 
 
 _NUMBER_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)*$")
@@ -181,9 +187,10 @@ class TableAwareEvidenceResolver:
         lines = [line.strip() for line in index_text.splitlines() if "|" in line]
         if len(lines) < 2:
             return []
-        headers = _cells(lines[0])
-        if len(headers) < 2:
+        raw_headers = _cells(lines[0])
+        if len(raw_headers) < 2:
             return []
+        headers = expand_inherited_headers(raw_headers)
 
         table_id = str(unit.get("table_id") or unit.get("evidence_id") or unit.get("region_id") or "")
         raw_source = str(unit.get("raw_text") or index_text)
@@ -212,8 +219,7 @@ class TableAwareEvidenceResolver:
                     continue
                 parameter = headers[column_index] if column_index < len(headers) else f"cột {column_index}"
                 parameter = parameter.strip(" —-")
-                unit_match = _UNIT_RE.search(parameter)
-                unit_name = unit_match.group(1) if unit_match else None
+                unit_name = extract_unit_from_header(parameter, headers)
                 condition = parameter if "—" in headers[column_index] or any(
                     cue in normalize_vietnamese(parameter) for cue in ("du bao", "hien tai", "thiet ke", "nam ", "tuan")
                 ) else None
@@ -254,6 +260,11 @@ class TableAwareEvidenceResolver:
         parameter_cues = [intent.parameter, *intent.aliases] if intent.parameter else []
         if any(normalize_vietnamese(cue) in parameter for cue in parameter_cues if cue):
             score += 10.0
+        # Explicit column/attribute requests (e.g. "báo động I, II, III" -> BĐ I/II/III,
+        # "bề rộng" -> Bề rộng) outweigh generic bulletin-date cues.
+        req_attrs = _requested_attributes_from_query(question)
+        if req_attrs and any(_attribute_matches(fact.parameter, qa) for qa in req_attrs):
+            score += 14.0
         # A full source header quoted in the question is stronger than a broad
         # ontology alias such as "lượng mưa" or "diện tích".
         if parameter and parameter in nq:
@@ -284,8 +295,22 @@ class TableAwareEvidenceResolver:
                     candidates.append((score, page_rank, fact))
         candidates.sort(key=lambda item: (-item[0], item[1], item[2].evidence_id))
 
+        req_attrs = _requested_attributes_from_query(question)
         selected: list[dict[str, Any]] = []
         seen_cells: set[str] = set()
+        # When multiple attributes are requested for an entity, prefer keeping
+        # all matching cells from the single highest-scoring (table_id, row_id).
+        if len(req_attrs) > 1 and candidates:
+            top_table = candidates[0][2].table_id
+            top_row = candidates[0][2].row_id
+            for score, page_rank, fact in candidates:
+                if fact.table_id == top_table and fact.row_id == top_row and fact.evidence_id not in seen_cells:
+                    if any(_attribute_matches(fact.parameter, qa) for qa in req_attrs):
+                        selected.append(fact.to_evidence_dict(score, page_rank))
+                        seen_cells.add(fact.evidence_id)
+                        if len(selected) >= max_facts:
+                            return selected
+
         for score, page_rank, fact in candidates:
             if fact.evidence_id in seen_cells:
                 continue
