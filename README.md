@@ -2,9 +2,36 @@
 
 ### Hệ thống Hỏi đáp và Truy xuất Định vị Bằng chứng cho Tài liệu Thủy lợi Tiếng Việt
 
-VietIrr-RAG là hệ thống phần mềm nghiên cứu phục vụ hỏi đáp có căn cứ (Retrieval-Augmented Generation - RAG) chuyên biệt cho hồ sơ kỹ thuật công trình thủy lợi, quy trình vận hành hồ chứa và an toàn đập tại Việt Nam. Nền tảng kết hợp truy xuất hỗn hợp phân cấp (BM25 + BGE-M3 + RRF + Cross-Encoder reranking), định vị bằng chứng theo cấu trúc bố cục từ Trang đến Vùng (Hierarchical Page-to-Region), mô hình ngôn ngữ sinh cục bộ (Qwen 2.5:7B), cơ chế kiểm soát trích dẫn nghiêm ngặt (Citation Guard) và giám sát bản thể học miền thủy lực ở chế độ chạy ngầm (Ontology Shadow Mode).
+VietIrr-RAG là hệ thống hỏi đáp có căn cứ (Retrieval-Augmented Generation - RAG) chuyên biệt cho hồ sơ kỹ thuật công trình thủy lợi, quy trình vận hành liên hồ chứa và bản tin thủy văn tại Việt Nam. Phiên bản hiện hành kết hợp **Corpus V5 Document Intelligence & Structured Knowledge Store** (chạy song song blue/green với Corpus V4), truy xuất hỗn hợp phân cấp (**BM25 + BGE-M3 + RRF + BGE-Reranker-v2-M3**), mô hình ngôn ngữ cục bộ (**Qwen2.5:7B**), **Relation-Aware Citation Grounding Guard (P5)**, hội thoại đa lượt (SQLite) và phân quyền dữ liệu công khai.
 
-[English Version](docs/README.en.md) | [Đặc tả Kiến trúc](docs/ARCHITECTURE.md) | [Quy trình Truy xuất R6](docs/RETRIEVAL_PIPELINE.md) | [Nghi thức Đánh giá](docs/EVALUATION.md) | [Giám sát Bản thể học](docs/ONTOLOGY_VERIFICATION.md) | [Hướng dẫn Khởi chạy](docs/SETUP.md) | [Quản trị Dữ liệu](docs/DATA_AVAILABILITY.md)
+[Báo cáo Tổng quan 1 Trang (PDF)](VietIRR_RAG_Executive_Summary_OnePager.pdf) | [English Version](docs/README.en.md) | [Đặc tả Kiến trúc](docs/ARCHITECTURE.md) | [Quy trình Truy xuất R6](docs/RETRIEVAL_PIPELINE.md) | [Nghi thức Đánh giá](docs/EVALUATION.md) | [Giám sát Bản thể học](docs/ONTOLOGY_VERIFICATION.md) | [Hướng dẫn Khởi chạy](docs/SETUP.md) | [Quản trị Dữ liệu](docs/DATA_AVAILABILITY.md)
+
+---
+
+## Cập nhật Sản phẩm Mới nhất — Corpus V5 & Production Release (12/2026)
+
+| Hạng mục | Corpus V4 Baseline | Corpus V5 + Production Release |
+| :--- | :---: | :---: |
+| **Document Intelligence & Kho Tri thức** | 93 PDF / 2.578 trang (V4) | **29.775 bản ghi chuẩn hóa 25 trường** (SQLite + JSONL, blue/green) |
+| **OCR/Parser Bake-off (35 trang Gold)** | Anchor `0,8781` · Numeric `0,8810` | **Anchor `1,0000` · Numeric `1,0000` (`713` ô bảng)** |
+| **Ma trận Bảng Phụ lục I QĐ 740 & Adversarial** | Chưa có | **60/60 ô bảng · 103/103 PASS** (chặn tráo cột & tráo số hiệu hồ) |
+| **Độ trễ trung vị (77 lượt Baseline Live)** | `1.070,5 ms` | **`162,97 ms`** (**nhanh hơn 6,5×**) |
+| **30 câu hỏi Unseen mới trên Website Public** | — | **`30/30` PASS · `p50 = 59,9 ms`** (`0` lỗi bịa số liệu) |
+| **Kiểm thử Tự động & Bảo mật** | — | **`137/137` regression/matrix tests · `9/9` bảo mật live · `36/36` PDF citations** |
+| **Phân quyền Kho Tài liệu Public (`v2.2`)** | `15 / 93` PDF | **`55 / 93` PDF công khai `.gov.vn`** (`38/93` giữ `UNKNOWN_PENDING_REVIEW`) |
+
+**Các nâng cấp nổi bật:**
+- **Tái dựng bảng theo vị trí cột thực tế & thông số xuyên trang** (`src/viirr_v5/document_intelligence.py`, `src/viirr_v5/knowledge_store.py`): khôi phục các thông số ngắn từng bị rơi do OCR, xử lý tiêu đề xuyên trang (`Hồ Huội Quảng`, `Hồ Hồi Xuân`) và gắn cờ `COLUMN_COUNT_MISMATCH`.
+- **Relation-Aware Citation Grounding Guard** (`src/viirr_rag/pipeline.py`): đối chiếu chặt `(Thực thể – Thuộc tính – Giá trị – Đơn vị – Điều kiện lũ/Chu kỳ)` trên trang PDF gốc; chặn nhầm cột bảng lũ (`Sơn La` ↔ `Hòa Bình`) và phân biệt chính xác tên hồ bậc thang (`Bá Thước 1` ↔ `Bá Thước 2`, `Cẩm Thủy 1`).
+- **Trải nghiệm sản phẩm hoàn chỉnh** (`src/viirr_api/`): hội thoại nhiều lượt (SQLite + contextual query resolver), hỏi làm rõ khi câu hỏi thiếu thông tin hoặc mơ hồ thực thể (`Hồ Bá Thước`), tìm/mở tài liệu trực tiếp, trích dẫn mở đúng trang PDF, xác thực session token và rate-limit `60 req/phút`.
+- **Khởi chạy & Rollback nhanh (Windows + Local GPU):**
+  ```powershell
+  # Chạy mặc định với Corpus V5 + Tailscale Funnel HTTPS
+  .\scripts\start_public_vietirr.ps1 -UseTailscaleFunnel
+
+  # Rollback tức thì về Corpus V4 nếu cần
+  .\scripts\start_public_vietirr.ps1 -UseTailscaleFunnel -CorpusVersion v4
+  ```
 
 ---
 
