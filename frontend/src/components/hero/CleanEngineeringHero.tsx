@@ -1,5 +1,4 @@
-import { ArrowRight, BookOpen, CheckCircle2, ChevronDown, Database, Droplets, Layers, ShieldCheck, Tv } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { ArrowRight } from 'lucide-react'
 import { OPERATIONAL_CORPUS_V4 } from '../../config/systemMetrics'
 
 interface CleanEngineeringHeroProps {
@@ -48,11 +47,6 @@ export function CleanEngineeringHero({ onScrollToWorkspace }: CleanEngineeringHe
             <span>Mở Bàn làm việc RAG</span>
             <ArrowRight size={15} />
           </button>
-
-          <Link to="/presentation" className="btn-secondary-action">
-            <Tv size={15} />
-            <span>Chế độ Báo cáo Hội đồng (16:9)</span>
-          </Link>
         </div>
 
         {/* 4 Trust & Integrity Metric Cards — Synchronized with V4_R6_FROZEN */}
