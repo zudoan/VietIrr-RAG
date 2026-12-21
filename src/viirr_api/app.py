@@ -6,8 +6,11 @@ import asyncio
 import hashlib
 import logging
 import math
+import mimetypes
 import threading
 import time
+
+mimetypes.add_type("application/javascript", ".mjs")
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Generator
 from contextlib import asynccontextmanager
@@ -479,7 +482,7 @@ def create_app(
             path = r6_service.resolve_pdf(doc_id)
             if path is None:
                 raise HTTPException(status_code=404, detail="PDF không khả dụng trong workspace.")
-            return FileResponse(path, media_type="application/pdf", filename=Path(path).name)
+            return FileResponse(path, media_type="application/pdf", filename=Path(path).name, content_disposition_type="inline")
         if settings_value.public_mode and not permission_policy.can_public_pdf(doc_id) and doc_id not in public_pdf_allowlist and record.redistribution_status.upper() not in PUBLIC_REDISTRIBUTION_STATUSES:
             raise HTTPException(status_code=403, detail="PDF không được phép tái phân phối công khai; hãy dùng liên kết nguồn chính thức.")
         path = repo.pdf_path(doc_id)
@@ -487,7 +490,7 @@ def create_app(
             path = r6_service.resolve_pdf(doc_id) if r6_service is not None else None
         if path is None:
             raise HTTPException(status_code=404, detail="PDF không khả dụng trong workspace.")
-        return FileResponse(path, media_type="application/pdf", filename=Path(path).name)
+        return FileResponse(path, media_type="application/pdf", filename=Path(path).name, content_disposition_type="inline")
 
     def _extract_session_token(
         request: Request,
