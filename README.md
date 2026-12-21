@@ -51,24 +51,6 @@
 
 ---
 
-## Mục lục
-
-- [Tổng quan Dự án và Thách thức Kỹ thuật](#tổng-quan-dự-án-và-thách-thức-kỹ-thuật)
-- [Kiến trúc Hệ thống](#kiến-trúc-hệ-thống)
-- [Các Thành phần Kỹ thuật Cốt lõi](#các-thành-phần-kỹ-thuật-cốt-lõi)
-- [Tập Dữ liệu và Tiêu chuẩn Đánh giá](#tập-dữ-liệu-và-tiêu-chuẩn-đánh-giá)
-- [Kết quả Đánh giá Thực nghiệm](#kết-quả-đánh-giá-thực-nghiệm)
-- [Xác thực Ràng buộc Bản thể học](#xác-thực-ràng-buộc-bản-thể-học)
-- [Ứng dụng Web và Không gian Làm việc Bằng chứng](#ứng-dụng-web-và-không-gian-làm-việc-bằng-chứng)
-- [Hướng dẫn Khởi chạy Nhanh](#hướng-dẫn-khởi-chạy-nhanh)
-- [Cấu trúc Kho Lưu trữ](#cấu-trúc-kho-lưu-trữ)
-- [Kiểm thử và Tính Tái lập](#kiểm-thử-và-tính-tái-lập)
-- [Tiến trình Lịch sử Nghiên cứu](#tiến-trình-lịch-sử-nghiên-cứu)
-- [Hạn chế Khoa học Đã Biết](#hạn-chế-khoa-học-đã-biết)
-- [Chính sách Dữ liệu và Bản quyền](#chính-sách-dữ-liệu-và-bản-quyền)
-- [Trích dẫn Khoa học](#trích-dẫn-khoa-học)
-
----
 
 ## Tổng quan Dự án và Thách thức Kỹ thuật
 
