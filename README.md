@@ -8,7 +8,7 @@
 
 VietIrr-RAG là hệ thống hỏi đáp có căn cứ (Retrieval-Augmented Generation - RAG) chuyên biệt cho hồ sơ kỹ thuật công trình thủy lợi, quy trình vận hành liên hồ chứa và bản tin thủy văn tại Việt Nam. Phiên bản hiện hành kết hợp **Corpus V5 Document Intelligence & Structured Knowledge Store** (chạy song song blue/green với Corpus V4), truy xuất hỗn hợp phân cấp (**BM25 + BGE-M3 + RRF + BGE-Reranker-v2-M3**), mô hình ngôn ngữ cục bộ (**Qwen2.5:7B**), **Relation-Aware Citation Grounding Guard (P5)**, hội thoại đa lượt (SQLite) và phân quyền dữ liệu công khai.
 
-[🚀 Mở Web Demo Trực tiếp](https://desktop-j839hmi.tailbe0b4e.ts.net) | [📄 Báo cáo Tổng quan 1 Trang (PDF)](VietIRR_RAG_Executive_Summary_OnePager.pdf) | [English Version](docs/README.en.md) | [Đặc tả Kiến trúc](docs/ARCHITECTURE.md) | [Quy trình Truy xuất R6](docs/RETRIEVAL_PIPELINE.md) | [Nghi thức Đánh giá](docs/EVALUATION.md) | [Hướng dẫn Khởi chạy](docs/SETUP.md)
+[ Mở Web Demo Trực tiếp](https://desktop-j839hmi.tailbe0b4e.ts.net) | [ Báo cáo Tổng quan 1 Trang (PDF)](VietIRR_RAG_Executive_Summary_OnePager.pdf) | [English Version](docs/README.en.md) | [Đặc tả Kiến trúc](docs/ARCHITECTURE.md) | [Quy trình Truy xuất R6](docs/RETRIEVAL_PIPELINE.md) | [Nghi thức Đánh giá](docs/EVALUATION.md) | [Hướng dẫn Khởi chạy](docs/SETUP.md)
 
 ---
 
