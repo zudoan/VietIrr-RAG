@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Copy,
+  Droplets,
   ExternalLink,
   FileCheck,
   FileText,
@@ -21,8 +22,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  User,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api'
 import { OPERATIONAL_CORPUS_V4 } from '../../config/systemMetrics'
 import { VERIFIED_DEMO_QUESTIONS } from '../../config/demoQuestions'
@@ -297,6 +299,32 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
     activeEntity?: string | null
   } | null>(null)
   const [activeDemoFilter, setActiveDemoFilter] = useState<'ALL' | 'SINGLE' | 'COMPARE' | 'HYDRO' | 'BOUNDARY'>('ALL')
+  const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null)
+  const [streamedChars, setStreamedChars] = useState<number>(0)
+  const chatScrollRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const el = chatScrollRef.current
+    if (!el) return
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  }, [conversationTurns, streamedChars])
+
+  useEffect(() => {
+    if (!streamingTurnId) return
+    const target = conversationTurns.find((t) => t.id === streamingTurnId)
+    const fullLen = target?.answer?.length ?? 0
+    if (!target || target.isPending || fullLen === 0 || streamedChars >= fullLen) {
+      if (fullLen > 0 && streamedChars >= fullLen) {
+        setStreamingTurnId(null)
+      }
+      return
+    }
+    const step = Math.max(4, Math.ceil(fullLen / 42))
+    const timer = window.setTimeout(() => {
+      setStreamedChars((prev) => Math.min(fullLen, prev + step))
+    }, 18)
+    return () => window.clearTimeout(timer)
+  }, [streamingTurnId, streamedChars, conversationTurns])
 
   const filteredDemoQuestions = useMemo(() => {
     if (activeDemoFilter === 'SINGLE') {
@@ -422,6 +450,7 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
       }
       const responseType = response.response_type ?? 'ANSWER'
       const isSystemError = isSystemErrorResponseType(responseType)
+      const finalTurnId = response.message_id ?? pendingTurnId
       setQaResponse(response)
       setResumedContext(null)
       setConversationTurns((prev) =>
@@ -429,7 +458,7 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
           turn.id === pendingTurnId
             ? {
                 ...turn,
-                id: response.message_id ?? pendingTurnId,
+                id: finalTurnId,
                 answer: response.answer,
                 resolvedQuery: response.resolved_query ?? null,
                 contextUsed: Boolean(response.context_used),
@@ -446,6 +475,10 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
             : turn
         )
       )
+      if (response.answer && !isSystemError) {
+        setStreamedChars(0)
+        setStreamingTurnId(finalTurnId)
+      }
       const rawCitations = response.citations && response.citations.length > 0
         ? response.citations
         : (response.retrieved_references ?? [])
@@ -655,125 +688,124 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
         </div>
       </aside>
 
-      {/* ─── CENTER COLUMN: Search & Evidence Stream ─── */}
+      {/* ─── CENTER COLUMN: ChatGPT / Gemini-style Sequential Chat & Evidence Stream ─── */}
       <main className="clean-center-stream">
-        {/* Search Input Box */}
-        <div className="clean-search-card">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              handleExecuteR6()
+        {/* ─── MAIN CHAT CONTAINER (Header + Scrollable Sequential Thread + Bottom Composer) ─── */}
+        <section
+          className="answer-primary-card"
+          aria-label="Khung hội thoại VietIrr-RAG"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            padding: 0,
+            overflow: 'hidden',
+          }}
+        >
+          {/* Chat Header */}
+          <div
+            className="answer-card-header"
+            style={{
+              padding: '12px 16px',
+              borderBottom: '1px solid var(--border-subtle, #e2e8f0)',
+              marginBottom: 0,
             }}
-            className="clean-search-form"
           >
-            <div className="clean-input-row">
-              <Search size={18} className="search-icon text-muted" />
-              <input
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Nhập câu hỏi tra cứu về hồ chứa, dung tích xả lũ, quy hoạch lưu vực..."
-                className="clean-text-input"
-              />
-              <button
-                type="submit"
-                disabled={isSearching}
-                className="clean-search-btn"
-                aria-label="Thực hiện truy xuất"
+            <div className="answer-badge-wrap">
+              <span className="answer-status-badge is-verified">
+                <MessageSquare size={14} className="text-teal" />
+                <span>
+                  Trợ lý Thủy lợi VietIrr-RAG
+                  {conversationTurns.length > 0 ? ` (${conversationTurns.length} lượt)` : ''}
+                </span>
+              </span>
+              {(resumedContext?.activeDocTitle || resumedContext?.activeEntity) && (
+                <span className="cit-page font-mono" style={{ marginLeft: 8 }}>
+                  Ngữ cảnh: {resumedContext.activeEntity || resumedContext.activeDocTitle}
+                </span>
+              )}
+            </div>
+            <div className="answer-header-actions" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {(conversationId || conversationTurns.length > 0) && (
+                <button
+                  type="button"
+                  className="btn-tech-toggle"
+                  onClick={handleNewConversation}
+                  disabled={isSearching}
+                  title="Xóa ngữ cảnh hiện tại và bắt đầu hội thoại mới"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                >
+                  <RotateCcw size={12} />
+                  <span>Hội thoại mới</span>
+                </button>
+              )}
+              <ShieldCheck size={14} className="text-emerald" />
+              <span className="font-mono" style={{ fontSize: 11, opacity: 0.78 }}>Evidence-First</span>
+            </div>
+          </div>
+
+          {/* Scrollable Sequential Chat Thread (ChatGPT / Gemini flow) */}
+          <div
+            ref={chatScrollRef}
+            className="answer-content-prose"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 16,
+              padding: '16px',
+              minHeight: 360,
+              maxHeight: 560,
+              overflowY: 'auto',
+              background: 'var(--bg-subtle, #f8fafc)',
+            }}
+          >
+            {isResumingSession && (
+              <div className="clean-quote-box" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <RefreshCw size={14} className="spin text-teal" />
+                <span>Đang khôi phục phiên hội thoại trước đó...</span>
+              </div>
+            )}
+
+            {requestError && conversationTurns.length === 0 && (
+              <div className="clean-quote-box" role="alert">
+                <strong>R6/Qwen chưa khả dụng:</strong> {requestError}
+              </div>
+            )}
+
+            {conversationTurns.length === 0 && !isResumingSession && (
+              <div
+                style={{
+                  margin: 'auto',
+                  textAlign: 'center',
+                  maxWidth: 520,
+                  padding: '28px 16px',
+                  color: 'var(--text-muted, #475569)',
+                }}
               >
-                {isSearching ? <RefreshCw size={15} className="spin" /> : <Send size={15} />}
-                <span>{isSearching ? 'Đang truy xuất' : 'Tìm kiếm'}</span>
-              </button>
-            </div>
-
-            <div className="clean-toolbar-row">
-              <div className="toolbar-left-group">
-                <span className="toolbar-label">Số lượng bằng chứng (Top-K):</span>
-                {[5, 8, 12].map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    className={`clean-pill-btn ${topK === k ? 'is-active' : ''}`}
-                    onClick={() => setTopK(k)}
-                  >
-                    K={k}
-                  </button>
-                ))}
-              </div>
-
-              <div className="toolbar-right-group" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                {(conversationId || conversationTurns.length > 0) && (
-                  <button
-                    type="button"
-                    className="btn-tech-toggle"
-                    onClick={handleNewConversation}
-                    disabled={isSearching}
-                    title="Xóa ngữ cảnh hiện tại và bắt đầu hội thoại mới"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                  >
-                    <RotateCcw size={12} />
-                    <span>Hội thoại mới</span>
-                  </button>
-                )}
-                <ShieldCheck size={14} className="text-emerald" />
-                <span className="font-mono">Evidence-First · Provenance Verified</span>
-              </div>
-            </div>
-          </form>
-        </div>
-
-        {/* Minimalist Data Flow Indicator */}
-        <DataFlowVisualizer
-          isSearching={isSearching}
-          latencyMs={searchResponse?.latency_ms}
-          resultCount={searchResponse?.result_count}
-        />
-
-        {/* Results Stream Section */}
-        <div className="clean-results-section">
-          {isResumingSession && (
-            <div className="clean-quote-box" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <RefreshCw size={14} className="spin text-teal" />
-              <span>Đang khôi phục phiên hội thoại trước đó...</span>
-            </div>
-          )}
-
-          {requestError && conversationTurns.length === 0 && (
-            <div className="clean-quote-box" role="alert">
-              <strong>R6/Qwen chưa khả dụng:</strong> {requestError}
-            </div>
-          )}
-
-          {/* ─── FULL ORDERED MULTI-TURN CHAT TRANSCRIPT ─── */}
-          {conversationTurns.length > 0 && (
-            <section className="answer-primary-card" aria-label="Lịch sử hội thoại đa lượt">
-              <div className="answer-card-header">
-                <div className="answer-badge-wrap">
-                  <span className="answer-status-badge is-verified">
-                    <MessageSquare size={14} className="text-teal" />
-                    <span>Hội thoại tra cứu ({conversationTurns.length} lượt)</span>
-                  </span>
-                  {(resumedContext?.activeDocTitle || resumedContext?.activeEntity) && (
-                    <span className="cit-page font-mono" style={{ marginLeft: 8 }}>
-                      Ngữ cảnh: {resumedContext.activeEntity || resumedContext.activeDocTitle}
-                    </span>
-                  )}
+                <div
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 12,
+                    background: 'rgba(15, 118, 110, 0.12)',
+                    color: '#0f766e',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: 12,
+                  }}
+                >
+                  <Droplets size={22} />
                 </div>
-                <div className="answer-header-actions">
-                  <button
-                    type="button"
-                    className="btn-tech-toggle"
-                    onClick={handleNewConversation}
-                    disabled={isSearching}
-                  >
-                    <RotateCcw size={12} style={{ marginRight: 4 }} />
-                    <span>Hội thoại mới</span>
-                  </button>
-                </div>
+                <h3 style={{ margin: '0 0 6px 0', fontSize: 16, color: 'var(--text-primary, #0f172a)' }}>
+                  Xin chào! Tôi là Trợ lý Tri thức Thủy lợi VietIrr-RAG
+                </h3>
+                <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55 }}>
+                  Đặt câu hỏi về mực nước, dung tích hồ chứa, lưu lượng lũ Qmax/W20 hoặc chọn một câu hỏi mẫu ở cột bên trái. Mỗi câu trả lời đều kèm số trang và liên kết mở PDF gốc để đối chiếu.
+                </p>
               </div>
+            )}
 
-              <div className="answer-content-prose" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                {conversationTurns.map((turn, idx) => {
+            {conversationTurns.map((turn, idx) => {
                   const isSystemError =
                     Boolean(turn.error) || isSystemErrorResponseType(turn.responseType)
                   const isClarification =
@@ -803,45 +835,110 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
                       isRelatedEvidence ||
                       isNoRelevant ||
                       isOutOfScope)
+                  const isStreamingThisTurn = streamingTurnId === turn.id && !turn.isPending
+                  const displayedAnswer = isStreamingThisTurn
+                    ? turn.answer.slice(0, streamedChars)
+                    : turn.answer
 
                   return (
                     <div
                       key={turn.id}
                       style={{
-                        borderBottom: idx < conversationTurns.length - 1 ? '1px solid var(--border-subtle, #e2e8f0)' : 'none',
-                        paddingBottom: idx < conversationTurns.length - 1 ? 14 : 0,
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: 8,
+                        gap: 10,
                       }}
                     >
-                      {/* User Turn */}
+                      {/* User Bubble (Right-aligned like ChatGPT / Gemini) */}
                       {turn.question && (
                         <div
                           style={{
-                            background: 'var(--bg-muted, #f8fafc)',
-                            border: '1px solid var(--border-subtle, #e2e8f0)',
-                            borderRadius: 8,
-                            padding: '8px 12px',
+                            alignSelf: 'flex-end',
+                            maxWidth: '82%',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'flex-end',
+                            gap: 4,
                           }}
                         >
-                          <div style={{ fontSize: 11, opacity: 0.75, marginBottom: 4, fontWeight: 600 }}>
-                            Lượt {idx + 1} · Câu hỏi của bạn
+                          <div
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              fontSize: 11,
+                              opacity: 0.72,
+                              fontWeight: 600,
+                            }}
+                          >
+                            <span>Bạn · Lượt {idx + 1}</span>
+                            <User size={11} />
                           </div>
-                          <div style={{ fontWeight: 500 }}>{turn.question}</div>
+                          <div
+                            style={{
+                              background: '#0f766e',
+                              color: '#ffffff',
+                              borderRadius: '16px 16px 4px 16px',
+                              padding: '10px 14px',
+                              fontSize: 14,
+                              lineHeight: 1.5,
+                              boxShadow: '0 1px 2px rgba(15, 23, 42, 0.08)',
+                              wordBreak: 'break-word',
+                            }}
+                          >
+                            {turn.question}
+                          </div>
                           {turn.contextUsed && turn.resolvedQuery && (
-                            <div style={{ fontSize: 12, marginTop: 4, opacity: 0.8 }}>
-                              <strong>Đã giải nghĩa ngữ cảnh:</strong> &ldquo;{turn.resolvedQuery}&rdquo;
+                            <div style={{ fontSize: 11.5, opacity: 0.78, textAlign: 'right' }}>
+                              <strong>Ngữ cảnh suy luận:</strong> &ldquo;{turn.resolvedQuery}&rdquo;
                             </div>
                           )}
                         </div>
                       )}
 
-                      {/* Assistant Turn */}
+                      {/* Assistant Bubble (Left-aligned with AI avatar) */}
+                      <div
+                        style={{
+                          alignSelf: 'flex-start',
+                          maxWidth: '94%',
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: 10,
+                          width: '100%',
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: '50%',
+                            background: 'rgba(15, 118, 110, 0.12)',
+                            color: '#0f766e',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                            marginTop: 2,
+                          }}
+                          title="VietIrr-RAG AI"
+                        >
+                          <Droplets size={14} />
+                        </div>
+
+                        <div
+                          style={{
+                            flex: 1,
+                            background: '#ffffff',
+                            border: '1px solid var(--border-subtle, #e2e8f0)',
+                            borderRadius: '4px 16px 16px 16px',
+                            padding: '11px 14px',
+                            boxShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
+                          }}
+                        >
                       {turn.isPending ? (
-                        <div className="clean-quote-box" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <RefreshCw size={14} className="spin text-teal" />
-                          <span>Đang truy xuất bằng chứng và đối chiếu trích dẫn...</span>
+                        <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, color: '#0f766e' }}>
+                          <RefreshCw size={14} className="spin" />
+                          <span>Đang truy xuất bằng chứng và đối chiếu PDF...</span>
                         </div>
                       ) : isSystemError ? (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -915,7 +1012,14 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
                             )}
                           </div>
 
-                          {turn.answer && <p style={{ margin: 0 }}>{turn.answer}</p>}
+                          {displayedAnswer && (
+                            <p style={{ margin: 0, whiteSpace: 'pre-line', lineHeight: 1.6 }}>
+                              {displayedAnswer}
+                              {isStreamingThisTurn && (
+                                <span style={{ display: 'inline-block', width: 6, height: 14, background: '#0f766e', marginLeft: 3, verticalAlign: 'middle', opacity: 0.75 }} />
+                              )}
+                            </p>
+                          )}
 
                           {/* DOCUMENT_RESULTS cards */}
                           {isDocumentResults && turn.documentResults && turn.documentResults.length > 0 && (
@@ -1056,53 +1160,120 @@ export function RagWorkspace({ initialQuery = '' }: RagWorkspaceProps) {
                           )}
                         </div>
                       )}
+                        </div>
+                      </div>
                     </div>
                   )
                 })}
+          </div>
+
+          {/* Bottom Chat Composer (Pinned at bottom like ChatGPT / Gemini) */}
+          <div
+            style={{
+              borderTop: '1px solid var(--border-subtle, #e2e8f0)',
+              background: '#ffffff',
+              padding: '12px 14px',
+            }}
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                handleExecuteR6()
+              }}
+              className="clean-search-form"
+            >
+              <div className="clean-input-row">
+                <Search size={18} className="search-icon text-muted" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Nhập câu hỏi tiếp theo về hồ chứa, lưu lượng lũ, quy trình vận hành..."
+                  className="clean-text-input"
+                />
+                <button
+                  type="submit"
+                  disabled={isSearching || !query.trim()}
+                  className="clean-search-btn"
+                  aria-label="Gửi câu hỏi"
+                >
+                  {isSearching ? <RefreshCw size={15} className="spin" /> : <Send size={15} />}
+                  <span>{isSearching ? 'Đang trả lời' : 'Gửi'}</span>
+                </button>
               </div>
 
-              {/* Collapsible Technical & Diagnostics Section for Latest Response */}
-              {qaResponse && (
-                <div className="tech-details-collapsible" style={{ marginTop: 12 }}>
-                  <button
-                    type="button"
-                    className="btn-tech-toggle"
-                    onClick={() => setShowTechDetails(!showTechDetails)}
-                  >
-                    <span>Chi tiết kỹ thuật & Chẩn đoán dành cho kiểm định viên</span>
-                    <ChevronRight size={13} className={`toggle-icon ${showTechDetails ? 'open' : ''}`} />
-                  </button>
-
-                  {showTechDetails && (
-                    <div className="tech-details-body font-mono">
-                      <div className="tech-row">
-                        <span>Pipeline / Mô hình:</span>
-                        <strong>{qaResponse.pipeline} · {qaResponse.generation_model}</strong>
-                      </div>
-                      <div className="tech-row">
-                        <span>Thời gian xử lý:</span>
-                        <span>Truy xuất {qaResponse.timing_ms.retrieval} ms | Sinh phản hồi {qaResponse.timing_ms.generation} ms | Tổng {qaResponse.timing_ms.total} ms</span>
-                      </div>
-                      <div className="tech-row">
-                        <span>Citation Guard:</span>
-                        <span className={qaResponse.guard_verdict === 'PASS' ? 'text-emerald' : 'text-amber'}>
-                          {qaResponse.guard_verdict} (Lý do: {qaResponse.guard_reason || 'OK'})
-                        </span>
-                      </div>
-                      <div className="tech-row">
-                        <span>Ontology Shadow Telemetry:</span>
-                        <span>Chế độ: {qaResponse.verification.mode} | Trạng thái: {qaResponse.verification.status}</span>
-                      </div>
-                      <div className="tech-row">
-                        <span>Evidence IDs:</span>
-                        <span>{qaResponse.citations.map(c => c.evidence_id).join(', ') || 'Không có citation'}</span>
-                      </div>
-                    </div>
-                  )}
+              <div className="clean-toolbar-row" style={{ marginTop: 8 }}>
+                <div className="toolbar-left-group">
+                  <span className="toolbar-label">Số lượng bằng chứng (Top-K):</span>
+                  {[5, 8, 12].map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`clean-pill-btn ${topK === k ? 'is-active' : ''}`}
+                      onClick={() => setTopK(k)}
+                    >
+                      K={k}
+                    </button>
+                  ))}
                 </div>
-              )}
-            </section>
-          )}
+                <div className="toolbar-right-group" style={{ fontSize: 11.5, opacity: 0.72 }}>
+                  Nhấn Enter để gửi · Hỗ trợ hỏi nối tiếp nhiều lượt
+                </div>
+              </div>
+            </form>
+
+            {/* Collapsible Technical & Diagnostics Section for Latest Response */}
+            {qaResponse && (
+              <div className="tech-details-collapsible" style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="btn-tech-toggle"
+                  onClick={() => setShowTechDetails(!showTechDetails)}
+                >
+                  <span>Chi tiết kỹ thuật & Chẩn đoán dành cho kiểm định viên</span>
+                  <ChevronRight size={13} className={`toggle-icon ${showTechDetails ? 'open' : ''}`} />
+                </button>
+
+                {showTechDetails && (
+                  <div className="tech-details-body font-mono">
+                    <div className="tech-row">
+                      <span>Pipeline / Mô hình:</span>
+                      <strong>{qaResponse.pipeline} · {qaResponse.generation_model}</strong>
+                    </div>
+                    <div className="tech-row">
+                      <span>Thời gian xử lý:</span>
+                      <span>Truy xuất {qaResponse.timing_ms.retrieval} ms | Sinh phản hồi {qaResponse.timing_ms.generation} ms | Tổng {qaResponse.timing_ms.total} ms</span>
+                    </div>
+                    <div className="tech-row">
+                      <span>Citation Guard:</span>
+                      <span className={qaResponse.guard_verdict === 'PASS' ? 'text-emerald' : 'text-amber'}>
+                        {qaResponse.guard_verdict} (Lý do: {qaResponse.guard_reason || 'OK'})
+                      </span>
+                    </div>
+                    <div className="tech-row">
+                      <span>Ontology Shadow Telemetry:</span>
+                      <span>Chế độ: {qaResponse.verification.mode} | Trạng thái: {qaResponse.verification.status}</span>
+                    </div>
+                    <div className="tech-row">
+                      <span>Evidence IDs:</span>
+                      <span>{qaResponse.citations.map(c => c.evidence_id).join(', ') || 'Không có citation'}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Minimalist Data Flow Indicator */}
+        <DataFlowVisualizer
+          isSearching={isSearching}
+          latencyMs={searchResponse?.latency_ms}
+          resultCount={searchResponse?.result_count}
+        />
+
+        {/* Evidence Results Section */}
+        <div className="clean-results-section">
 
           <div className="results-header-bar">
             <h2 className="results-main-title">
